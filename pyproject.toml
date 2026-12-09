@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cv-toolbox"
+version = "0.2.0"
+description = "计算机视觉算子工具箱：传统 CV + 检测跟踪，纯 NumPy 实现"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "cv-toolbox authors" }]
+keywords = [
+    "computer-vision",
+    "image-processing",
+    "opencv-alternative",
+    "object-detection",
+    "tracking",
+    "numpy",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# 视觉算子基于 NumPy 向量化实现；通用算法子包 algobox 本身仍为零依赖
+dependencies = ["numpy>=1.20"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "numpy>=1.20"]
+
+[tool.setuptools.packages.find]
+include = ["algobox*"]
+exclude = ["tests*", "examples*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

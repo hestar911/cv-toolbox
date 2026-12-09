@@ -1,0 +1,44 @@
+# 持续集成：多 Python 版本 × 多操作系统跑单元测试。
+# 目标：任何人 fork / 提 PR 后都能自动确认代码没有回归。
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test (py${{ matrix.python }} / ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false  # 某个组合失败不取消其它组合，便于一次看全
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: 安装依赖（视觉算子需要 NumPy）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pytest
+
+      - name: 用标准库 unittest 跑测试
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: 用 pytest 再跑一遍
+        # pytest 能识别 unittest 风格的测试类，交叉验证收集是否有遗漏
+        run: python -m pytest tests -q
+
+      - name: 运行示例脚本（冒烟测试）
+        run: python examples/demo.py
