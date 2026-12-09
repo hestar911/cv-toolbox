@@ -41,4 +41,7 @@ jobs:
         run: python -m pytest tests -q
 
       - name: 运行示例脚本（冒烟测试）
+        # windows-latest 控制台默认非 UTF-8，显式指定编码避免中文输出报错
+        env:
+          PYTHONIOENCODING: utf-8
         run: python examples/demo.py

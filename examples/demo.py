@@ -12,6 +12,12 @@ import sys
 # 会导致找不到 algobox 包。这里手动把项目根目录插到搜索路径最前面。
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Windows 控制台默认编码可能是 cp936 / cp1252，直接 print 中文会抛
+# UnicodeEncodeError。这里显式把标准输出重配为 UTF-8，保证在本地 CMD、
+# PowerShell 以及 GitHub Actions 的 windows-latest 上都能正常打印。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 import numpy as np
 
 from algobox.vision import (
