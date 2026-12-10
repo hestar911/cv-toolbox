@@ -17,7 +17,6 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import numpy as np
 
-from algobox.vision.morphology import bounding_boxes, label_connected_components
 from projects.ir_small_target import detect, evaluate_detection, local_contrast, synthesize_scene, white_tophat
 
 
@@ -27,15 +26,13 @@ def naive_threshold_baseline(image: np.ndarray, k: float = 3.0,
 
     失败模式很典型——云层比小目标亮得多，全局阈值被整体亮度带偏：
     要么把整片云判成目标，要么只留下云的碎边，同时漏掉弱目标。
+
+    实现已收敛到 :func:`projects.ir_small_target.detector.global_threshold_baseline`，
+    这里保留同名薄封装，便于演示脚本与评测脚本共用同一份逻辑。
     """
-    img = np.asarray(image, dtype=np.float64)
-    binary = img > (img.mean() + k * img.std())
-    labels, count = label_connected_components(binary, connectivity=8)
-    boxes = []
-    for (x, y, w, h) in bounding_boxes(labels, count):
-        if min_area <= w * h <= max_area:
-            boxes.append([x, y, x + w, y + h])
-    return np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+    from projects.ir_small_target.detector import global_threshold_baseline
+
+    return global_threshold_baseline(image, k=k, min_area=min_area, max_area=max_area)
 
 
 def report(title: str, image: np.ndarray, gt: np.ndarray, k: float = 4.0) -> None:

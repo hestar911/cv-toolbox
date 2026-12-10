@@ -80,3 +80,77 @@ def make_sequence(
         gt.append(np.asarray(boxes, dtype=np.float64).reshape(-1, 4))
 
     return frames, gt
+
+
+def make_occlusion_sequence(
+    n_frames: int = 40,
+    shape: tuple[int, int] = (120, 160),
+    box_size: int = 20,
+    noise: float = 2.0,
+    speed: float = 5.0,
+    occl_start: int = 12,
+    occl_len: int = 5,
+    seed: int = 0,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
+    """合成"单目标匀速运动、中途被完全遮挡数帧"的视频。
+
+    这是专门为**区分 IoU 跟踪器与 SORT** 设计的场景。关键参数是
+    ``speed × occl_len``（遮挡期间目标总共走了多远）：
+
+    * 若总位移小于目标尺寸，遮挡结束后目标仍与"遮挡前的旧框"重叠，纯 IoU
+      跟踪器靠旧框也能接上，看不出差别；
+    * 一旦总位移超过目标尺寸（默认 5 px/帧 × 5 帧 = 25 px > 20 px 的框），
+      旧框与新位置 **IoU 归零**，IoU 跟踪器必然匹配失败、分配新 ID；
+      而 SORT 用卡尔曼预测出的位置去接，IoU 仍然很高，ID 保持不变。
+
+    遮挡的实现方式：遮挡期间**不把目标画进画面**（真值里依然记录它的位置）。
+    这等价于目标被前景物体完全挡住——检测器看不到它，但它确实还在那里运动。
+    因此这段时间内的漏检是**数据固有的**，不是检测器的锅，正好用来考察跟踪器
+    的运动外推能力。
+
+    Args:
+        n_frames: 帧数。
+        shape: 帧尺寸 ``(h, w)``。
+        box_size: 目标边长。
+        noise: 高斯噪声标准差。
+        speed: 目标每帧右移的像素数。
+        occl_start: 开始被遮挡的帧号。
+        occl_len: 连续遮挡的帧数。
+        seed: 随机种子。
+
+    Returns:
+        ``(frames, gt_boxes, gt_ids)``：帧列表、每帧真值框、每帧真值对应的
+        **固定目标编号**（单目标场景恒为 ``[0]``，供 ID switch 统计使用）。
+    """
+    rng = np.random.default_rng(seed)
+    h, w = shape
+    background = make_background(shape)
+    y = int(h * 0.42)
+    occl_end = occl_start + occl_len
+
+    frames: list[np.ndarray] = []
+    gt: list[np.ndarray] = []
+    gt_ids: list[np.ndarray] = []
+
+    for t in range(n_frames):
+        frame = background.copy()
+        x = 8 + speed * t
+        visible = not (occl_start <= t < occl_end)
+
+        if visible:
+            x0 = int(round(x))
+            frame[y : y + box_size, x0 : x0 + box_size] = 205.0
+
+        frame = frame + rng.normal(0.0, noise, frame.shape)
+        frames.append(np.clip(frame, 0, 255))
+
+        # 真值始终记录目标（即使这一帧看不见）
+        inside = 0 <= x and x + box_size <= w
+        if inside:
+            gt.append(np.asarray([[x, y, x + box_size, y + box_size]], dtype=np.float64))
+            gt_ids.append(np.asarray([0], dtype=np.int64))
+        else:
+            gt.append(np.zeros((0, 4), dtype=np.float64))
+            gt_ids.append(np.zeros((0,), dtype=np.int64))
+
+    return frames, gt, gt_ids

@@ -57,3 +57,4 @@ jobs:
           python projects/ir_small_target/demo.py
           python projects/doc_scan/demo.py
           python projects/motion_detect/demo.py
+          python projects/motion_detect/demo_sort.py

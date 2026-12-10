@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from .detector import (
+    adaptive_threshold,
     detect,
     evaluate_detection,
+    global_threshold_baseline,
     gray_opening,
     local_contrast,
     synthesize_scene,
@@ -13,6 +15,8 @@ from .detector import (
 
 __all__ = [
     "detect",
+    "adaptive_threshold",
+    "global_threshold_baseline",
     "evaluate_detection",
     "synthesize_scene",
     "white_tophat",
