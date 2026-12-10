@@ -52,4 +52,8 @@ jobs:
         # windows-latest 控制台默认非 UTF-8，显式指定编码避免中文输出报错
         env:
           PYTHONIOENCODING: utf-8
-        run: python examples/demo.py
+        run: |
+          python examples/demo.py
+          python projects/ir_small_target/demo.py
+          python projects/doc_scan/demo.py
+          python projects/motion_detect/demo.py

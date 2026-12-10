@@ -51,7 +51,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（98 个用例）
+# 跑测试（110 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 
@@ -62,6 +62,23 @@ python examples/demo.py
 `demo.py` 会在一张合成图上依次演示：加噪 → 去噪 → 阈值分割 → 形态学清洗 →
 连通域定位 → Canny → Hough 直线 → NMS → AP 评测 → 多帧跟踪，并打印每一步的
 量化结果（例如中值滤波把 PSNR 从 18.1 dB 提到 28.7 dB）。
+
+## 三个完整项目 `projects/`
+
+算法算子之外，仓库里还有三个**端到端小项目**，把算子串成能解决实际问题的流水线，
+并用带真值的合成数据给出可验证指标。详见 [`projects/README.md`](projects/README.md)。
+
+| 项目 | 解决的问题 | 客观指标 | 对照方法 |
+|---|---|---|---|
+| [`ir_small_target`](projects/ir_small_target/) | 红外图像中只有几个像素的弱小目标检测 | 云杂波场景 **Pd 100% / Fa 0** | 全局阈值法 Pd 66.7% / Fa 19 |
+| [`doc_scan`](projects/doc_scan/) | 手机拍文档拍成梯形，自动掰正 | 角点误差 **0.04 px**，PSNR 23.4 dB / SSIM 0.91 | 极值角点法 PSNR 14.5 dB |
+| [`motion_detect`](projects/motion_detect/) | 固定机位视频的运动目标检测与跨帧关联 | 背景误差 0.70 灰度级，**2 目标 2 轨迹无跳变** | 滑动平均背景（鬼影，虚警 3.2）、帧差法 |
+
+```bash
+python projects/ir_small_target/demo.py    # 顶帽 + CFAR 阈值
+python projects/doc_scan/demo.py           # 单应变换 + 直线拟合求交
+python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
+```
 
 ## 目录结构
 
@@ -81,7 +98,11 @@ cv-toolbox/
 │   ├── search/           # 二分及变体
 │   ├── graphs/           # Dijkstra、拓扑排序
 │   └── dp/               # 动态规划题解
-├── tests/                # 98 个单元测试
+├── projects/             # ★ 三个端到端项目（详见 projects/README.md）
+│   ├── ir_small_target/    红外小目标检测：顶帽 + CFAR 阈值
+│   ├── doc_scan/           文档透视矫正：单应变换 + 直线拟合
+│   └── motion_detect/      运动目标检测：背景建模 + IoU 跟踪
+├── tests/                # 110 个单元测试（含三个项目的指标断言）
 ├── examples/demo.py      # 端到端流水线演示
 └── .github/workflows/    # CI（2 OS × 3 Python，共 6 个 job）
 ```
@@ -146,6 +167,9 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
   移动时容易丢 ID。补上 Kalman 滤波即可升级为完整 SORT。
 - **Canny 阈值需手调**：未实现 Otsu 自适应阈值。
 - **SSIM 未做多尺度**：MS-SSIM 未实现。
+- **项目指标来自合成数据**：`projects/` 下的 Pd/Fa、角点误差、PSNR 都是在自建合成
+  数据上测的——真值可控、结论可复现，但不代表真实数据集表现。要在真实数据上
+  说话，红外应换 NUAA-SIRST，文档应换 SmartDoc 之类的公开集。
 
 ## 后续计划
 
