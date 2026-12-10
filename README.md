@@ -1,5 +1,10 @@
 # cv-toolbox
 
+[![CI](https://github.com/hestar911/cv-toolbox/actions/workflows/ci.yml/badge.svg)](https://github.com/hestar911/cv-toolbox/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
+![NumPy](https://img.shields.io/badge/deps-NumPy%20only-013243?logo=numpy&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-green)
+
 **计算机视觉算子工具箱** —— 用纯 NumPy 手写实现传统 CV、目标检测后处理与多目标跟踪的核心算子。
 
 这个仓库的定位是**求职作品集**：不是为了替代 OpenCV，而是把视觉流水线里每个环节的
@@ -78,7 +83,7 @@ cv-toolbox/
 │   └── dp/               # 动态规划题解
 ├── tests/                # 98 个单元测试
 ├── examples/demo.py      # 端到端流水线演示
-└── .github/workflows/    # CI（3 OS × 3 Python）
+└── .github/workflows/    # CI（2 OS × 3 Python，共 6 个 job）
 ```
 
 ## 模块细节

@@ -1,5 +1,11 @@
 # 持续集成：多 Python 版本 × 多操作系统跑单元测试。
 # 目标：任何人 fork / 提 PR 后都能自动确认代码没有回归。
+#
+# 关于 macOS 的取舍：macos-latest runner 在免费额度下排队极慢，实测 17 分钟
+# 仍未分配到机器，导致整次 run 长期悬挂在 Queued、CI 状态无法收敛。本项目是
+# 纯 NumPy 数值算子，Linux + Windows 已覆盖主要环境差异（含 CRLF、控制台编码），
+# 故矩阵中暂不含 macOS。如需恢复，把下面 os 一行改回三项即可：
+#   os: [ubuntu-latest, windows-latest, macos-latest]
 name: CI
 
 on:
@@ -16,15 +22,17 @@ jobs:
     strategy:
       fail-fast: false  # 某个组合失败不取消其它组合，便于一次看全
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.11", "3.12"]
 
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        # v5 起使用 Node.js 24，避免 node20 弃用告警
+        uses: actions/checkout@v5
 
       - name: 安装 Python
-        uses: actions/setup-python@v5
+        # v6 起使用 Node.js 24
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
 
