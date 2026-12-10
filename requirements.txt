@@ -1,5 +1,7 @@
 # 运行视觉算子需要 NumPy；通用算法子包 algobox 本身零依赖
 numpy>=1.20
+# 读取真实数据集（PNG 图像与掩码）需要 Pillow；只在 dataset_eval 与对应测试里用到
+pillow>=9.0
 
 # 可选：跑测试与格式化
 pytest>=7.0
