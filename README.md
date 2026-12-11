@@ -31,10 +31,12 @@
 | 技能点 | 对应模块 | 关键函数 |
 |--------|---------|---------|
 | 图像滤波 | `vision.filters` | 均值/高斯（可分离）/中值/双边/锐化 |
+| **二值化阈值** | `vision.threshold` | Otsu 大津法、局部均值、Sauvola（积分图 O(1)） |
 | 形态学处理 | `vision.morphology` | 腐蚀、膨胀、开闭运算 |
 | 轮廓检测 | `vision.morphology` | 连通域标记（并查集两遍扫描）+ 外接框 |
 | 边缘检测 | `vision.edges` | Sobel 梯度、Canny、LoG |
-| **Hough 变换** | `vision.hough` | 直线投票、峰值提取、线段还原 |
+| **Hough 变换** | `vision.hough` | 直线投票、**圆检测（含梯度约束）**、峰值提取、线段还原 |
+| **模板匹配** | `vision.matching` | NCC 响应图（FFT / 直接卷积双路径）、多尺度、峰值抑制 |
 | 目标检测后处理 | `vision.detection` | IoU 矩阵、NMS、Soft-NMS |
 | 检测评测 | `vision.detection` | AP / mAP（COCO 风格 all-point 插值） |
 | 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT** |
@@ -52,7 +54,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（142 个用例）
+# 跑测试（163 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 
@@ -63,6 +65,14 @@ python examples/demo.py
 `demo.py` 会在一张合成图上依次演示：加噪 → 去噪 → 阈值分割 → 形态学清洗 →
 连通域定位 → Canny → Hough 直线 → NMS → AP 评测 → 多帧跟踪，并打印每一步的
 量化结果（例如中值滤波把 PSNR 从 18.1 dB 提到 28.7 dB）。
+
+```bash
+# 光照不均下的定位：阈值怎么选、模板匹配怎么抗曝光、圆检测怎么加速
+python examples/demo_measure.py
+```
+
+`demo_measure.py` 用一张"左暗右亮"的零件图直观测出全局 Otsu 的失效方式
+（左半前景 1.6% / 右半 98.9%），再对比局部阈值、NCC 定位与 Hough 圆的精度。
 
 ## 在真实数据集上的实测结果
 
@@ -120,9 +130,11 @@ cv-toolbox/
 ├── algobox/
 │   ├── vision/           # ★ 主线：视觉算子
 │   │   ├── filters.py      滤波（可分离卷积、双边）
+│   │   ├── threshold.py    Otsu / 局部均值 / Sauvola
 │   │   ├── morphology.py   形态学 + 连通域 + 外接框
 │   │   ├── edges.py        Sobel / Canny / LoG
-│   │   ├── hough.py        Hough 直线变换
+│   │   ├── hough.py        Hough 直线 + 圆检测
+│   │   ├── matching.py     NCC 模板匹配（FFT/直接双路径）+ 多尺度
 │   │   ├── detection.py    IoU / NMS / AP / mAP
 │   │   ├── metrics.py      PSNR / SSIM
 │   │   └── tracking.py     匈牙利匹配 + IoU Tracker
@@ -140,8 +152,10 @@ cv-toolbox/
 │       ├── kalman.py         8 维线性卡尔曼（常量速度模型）
 │       ├── sort_tracker.py   SORT：预测 + 两阶段匹配 + 马氏门控
 │       └── track_metrics.py  MOTA / IDSW / MT / ML / Frag
-├── tests/                # 142 个单元测试（含指标与卡尔曼性质的断言）
-├── examples/demo.py      # 端到端流水线演示
+├── tests/                # 163 个单元测试（含指标、卡尔曼性质、积分图对齐的断言）
+├── examples/
+│   ├── demo.py             端到端流水线演示
+│   └── demo_measure.py     光照不均下的定位演示（阈值 / 模板匹配 / 圆检测）
 └── .github/workflows/    # CI（2 OS × 3 Python，共 6 个 job）
 ```
 
@@ -168,11 +182,47 @@ cv-toolbox/
 Canny 四步齐全：高斯平滑 → Sobel 梯度 → 沿梯度方向的非极大值抑制（按 0/45/90/135°
 四个方向量化）→ 双阈值 + BFS 滞后连接。另有 LoG 用于跨尺度斑点检测。
 
+### 阈值 `vision.threshold`
+
+三种方法对应三种光照条件：
+
+| 函数 | 判据 | 适用 |
+|---|---|---|
+| `otsu_threshold` | 直方图类间方差最大 | 光照均匀、双峰明显 |
+| `local_mean_threshold` | `I > 邻域均值 + c` | 光照缓慢变化 |
+| `sauvola_threshold` | `I > 2μ − T_sauvola`（亮前景） | 光照不均 + 噪声大 |
+
+两个容易写错的地方，代码里都做了处理并加了注释：
+
+- **`R` 不能盲抄 128**。Sauvola 的 `σ/R` 是归一化项，`R` 应取"对比度量级"（≈对比度/2）。
+  低对比度图（红外、背光照片）若仍取 128，`σ/R→0`，阈值退化为 `μ(1±k)`，直接大面积漏检。
+- **符号约定**。OpenCV `ADAPTIVE_THRESH_MEAN_C` 用 `mean − C`，那是给深色文字配
+  `THRESH_BINARY_INV` 的；照抄去检亮目标会把**整片平坦背景**判成前景。本仓库统一为
+  `mean + c`（亮目标），对应 OpenCV 取 `C = −c`。
+
+局部均值和方差都走积分图，512×512 + 31×31 窗口耗时 16 ms。
+
 ### Hough `vision.hough`
 
 标准 (ρ, θ) 参数空间投票。核心向量化技巧：一次 `np.outer` 算出所有边缘点 × 所有角度
 的 ρ 值，再用 `np.bincount` 批量累加，避免逐点 Python 循环。`hough_line_segments`
 把检测结果与图像边界求交，还原成可直接绘制的线段端点。
+
+`hough_circles` 把参数空间扩到三维 `(a, b, r)`。两条路径：全角度投票（每个边缘点投
+180 票）与**梯度约束投票**（圆心必在梯度法线上，每点只投 2 票）。后者快一到两个数量级，
+但法线方向会被背景自身的亮度梯度污染——实测在 0.56 灰度/像素的光照梯度下圆心偏约 2 px，
+所以强梯度场景要先高通抑背景。
+
+### 模板匹配 `vision.matching`
+
+归一化互相关对增益和偏置都不变（`I → aI+b` 时 NCC 不变，SSD/SAD 直接失效）。
+三处工程细节：
+
+- **双路径**：小模板按行分块累加；大模板走 FFT。512² 图配 64² 模板从 2273 ms 降到 32 ms
+  （72 倍），两条路径的结果误差 8e-15，测试里有交叉验证。
+- **口径一致性**：卷积需要 *valid* 窗口（输出缩小），而阈值模块的局部统计是 *居中* 窗口
+  （输出同尺寸）。两者混用会让分子分母错开半个窗口——测试里用暴力实现逐像素比对锁死。
+- **多尺度**：模板按比率重采样后各跑一次，再把坐标映射回原图，跨尺度用中心距离去重。
 
 ### 检测 `vision.detection`
 
@@ -212,7 +262,7 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
   "输出矩形框 vs 输出像素掩码"的口径差异，**不可直接横向比较**（详见 RESULTS.md 第 6 节）。
 - **传统算子的超参必须按场景标定**：顶帽结构元尺寸与阈值系数 k 都要对着验证集调，
   没有跨数据集通用值。这是它相对深度学习的结构性劣势，实测见 RESULTS.md 第 3、4 节。
-- **Canny 阈值需手调**：未实现 Otsu 自适应阈值。
+- **Canny 仍用手动阈值**：`otsu_threshold` 已实现，但尚未接入 `canny` 的双阈值。
 - **SSIM 未做多尺度**：MS-SSIM 未实现。
 - **卡尔曼是线性模型**：只建模匀速运动，目标急转弯/加速时会外推失准。非线性场景
   需换 EKF/UKF；SORT 也未接外观特征（那是 DeepSORT 的范畴）。
@@ -224,8 +274,9 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 
 - [x] 加入 Kalman 滤波器 + 完整 SORT 关联
 - [x] 在真实数据集（NUAA-SIRST / IRSTD-1k / NUDT-SIRST）上做完整评测
-- [ ] 实现 Otsu 自适应二值化
-- [ ] 补充 Hough 圆检测
+- [x] 实现 Otsu 自适应二值化 + 局部均值 / Sauvola
+- [x] 补充 Hough 圆检测（含梯度约束投票）
+- [x] 实现 NCC 模板匹配（双路径 + 多尺度）
 - [ ] 用外观特征（ReID）扩展为 DeepSORT，进一步压 IDSW
 
 ## 参考

@@ -181,3 +181,132 @@ def draw_line_segments(
                 err += dx
                 y += sy
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Hough 圆检测
+# --------------------------------------------------------------------------- #
+def hough_circles(
+    edges: np.ndarray,
+    r_min: int = 5,
+    r_max: int | None = None,
+    r_step: int = 1,
+    theta_step: float = 2.0,
+    threshold_ratio: float = 0.5,
+    nms_radius: int = 3,
+    max_circles: int | None = None,
+    gradient: tuple[np.ndarray, np.ndarray] | None = None,
+) -> list[tuple[int, int, int, int]]:
+    """Hough 圆变换：把"找圆"变成"在 (x, y, r) 三维参数空间里找票数最高的点"。
+
+    原理
+    ----
+    圆周上的点满足 ``(x−a)² + (y−b)² = r²``，即三维参数空间
+    ``(a, b, r)`` 里的一张锥面。**同一个圆上的所有边缘点，锥面交于同一点**
+    ``(a*, b*, r*)``——对该点投票最多，即为检测结果。
+
+    实现上有两个关键取舍：
+
+    1. **半径离散化**：``r`` 从 ``r_min`` 到 ``r_max`` 按 ``r_step`` 采样，
+       累加器维度是 ``(H, W, len(radii))``。半径范围收得越窄，内存和耗时越省，
+       所以工程上必须给 ``r_min`` / ``r_max`` 一个物理上合理的区间。
+    2. **梯度方向约束**（传入 ``gradient`` 时启用）：圆心一定在边缘点的
+       **梯度方向**上——亮圆的边缘梯度朝外，圆心在 ``−∇I`` 一侧；暗圆相反。
+       于是每个点只需沿法线投两票（正负各一次），投票量从
+       ``360/theta_step`` 降到 2，同时把"不相关边缘碰巧凑出圆"的虚警压下去。
+       这是 OpenCV ``HOUGH_GRADIENT`` 的核心加速点。
+
+    Args:
+        edges: 二值边缘图。
+        r_min: 最小半径（像素）。
+        r_max: 最大半径；``None`` 时取图像短边的一半。
+        r_step: 半径采样步长。
+        theta_step: 无梯度模式下角度采样步长（度），越小越准越慢。
+        threshold_ratio: 峰值阈值 = ``threshold_ratio × 最高票数``。
+        nms_radius: 峰值抑制半径，``(a, b)`` 距离与 ``r`` 差都小于它时视为同一圆。
+        max_circles: 最多返回几个圆。
+        gradient: 可选 ``(gy, gx)`` 梯度场（``sobel_gradients`` 的前两项）。
+            提供时走梯度约束投票，速度快一到两个数量级。
+
+    Returns:
+        ``[(cx, cy, r, votes), ...]``，按票数降序。
+    """
+    img = np.asarray(edges) > 0
+    if img.ndim != 2:
+        raise ValueError("edges 必须是 2D 二值图")
+    h, w = img.shape
+
+    if r_max is None:
+        r_max = max(r_min + 1, min(h, w) // 2)
+    radii = np.arange(int(r_min), int(r_max) + 1, max(int(r_step), 1))
+    if radii.size == 0:
+        return []
+
+    ys, xs = np.nonzero(img)
+    if xs.size == 0:
+        return []
+
+    # 累加器：每个半径一层
+    acc = np.zeros((h, w, radii.size), dtype=np.float64)
+
+    if gradient is not None:
+        gy, gx = np.asarray(gradient[0], dtype=np.float64), np.asarray(gradient[1], dtype=np.float64)
+        # 边缘点处的梯度方向（法线）
+        phi = np.arctan2(gy[ys, xs], gx[ys, xs])
+        cos_p, sin_p = np.cos(phi), np.sin(phi)
+        for ri, r in enumerate(radii):
+            for sign in (1.0, -1.0):
+                # 圆心候选：沿法线正/反方向走 r 个像素
+                cx = np.rint(xs + sign * r * cos_p).astype(np.int64)
+                cy = np.rint(ys + sign * r * sin_p).astype(np.int64)
+                inside = (cx >= 0) & (cx < w) & (cy >= 0) & (cy < h)
+                if not inside.any():
+                    continue
+                flat = cy[inside] * w + cx[inside]
+                acc[:, :, ri] += np.bincount(flat, minlength=h * w).reshape(h, w)
+    else:
+        thetas = np.deg2rad(np.arange(0.0, 360.0, theta_step))
+        cos_t, sin_t = np.cos(thetas), np.sin(thetas)
+        for ri, r in enumerate(radii):
+            for c, s in zip(cos_t, sin_t):
+                cx = np.rint(xs - r * c).astype(np.int64)
+                cy = np.rint(ys - r * s).astype(np.int64)
+                inside = (cx >= 0) & (cx < w) & (cy >= 0) & (cy < h)
+                if not inside.any():
+                    continue
+                flat = cy[inside] * w + cx[inside]
+                acc[:, :, ri] += np.bincount(flat, minlength=h * w).reshape(h, w)
+
+    # 峰值提取：按票数降序贪心抑制
+    votes_flat = acc.ravel()
+    peak = float(votes_flat.max())
+    if peak <= 0:
+        return []
+    thresh = peak * float(threshold_ratio)
+
+    order = np.argsort(votes_flat)[::-1]
+    circles: list[tuple[int, int, int, int]] = []
+    n_r = radii.size
+    for idx in order:
+        v = float(votes_flat[idx])
+        if v < thresh:
+            break
+        yi, xi, ri = np.unravel_index(int(idx), acc.shape)
+        # 与已保留的圆比较：中心够近且半径够近就抑制
+        dup = False
+        for (cx0, cy0, r0, _) in circles:
+            if (
+                abs(int(xi) - cx0) <= nms_radius
+                and abs(int(yi) - cy0) <= nms_radius
+                and abs(int(radii[ri]) - r0) <= nms_radius
+            ):
+                dup = True
+                break
+        if dup:
+            continue
+        circles.append((int(xi), int(yi), int(radii[ri]), int(v)))
+        if max_circles is not None and len(circles) >= max_circles:
+            break
+
+    circles.sort(key=lambda c: -c[3])
+    return circles

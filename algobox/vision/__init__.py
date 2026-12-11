@@ -16,9 +16,11 @@
 各模块职责：
 
 * :mod:`~algobox.vision.filters`     —— 均值/高斯/中值/双边滤波、锐化
+* :mod:`~algobox.vision.threshold`   —— Otsu、局部均值、Sauvola 阈值
 * :mod:`~algobox.vision.morphology`  —— 腐蚀/膨胀/开闭、连通域标记、外接框
 * :mod:`~algobox.vision.edges`       —— Sobel 梯度、Canny、LoG
-* :mod:`~algobox.vision.hough`       —— Hough 直线变换
+* :mod:`~algobox.vision.hough`       —— Hough 直线 / 圆检测
+* :mod:`~algobox.vision.matching`    —— NCC 模板匹配、多尺度、峰值提取
 * :mod:`~algobox.vision.detection`   —— IoU、NMS、Soft-NMS、AP/mAP
 * :mod:`~algobox.vision.metrics`     —— MSE/MAE/PSNR/SSIM
 * :mod:`~algobox.vision.tracking`    —— 匈牙利匹配、IoU 跟踪器
@@ -46,7 +48,8 @@ from .filters import (
     median_filter,
     unsharp_mask,
 )
-from .hough import draw_line_segments, hough_line_segments, hough_lines
+from .hough import draw_line_segments, hough_circles, hough_line_segments, hough_lines
+from .matching import find_peaks, match_template, match_template_multiscale, ncc_map
 from .metrics import evaluate_restoration, mae, mse, psnr, ssim
 from .morphology import (
     bounding_boxes,
@@ -56,6 +59,12 @@ from .morphology import (
     label_connected_components,
     opening,
     region_area,
+)
+from .threshold import (
+    binary_threshold,
+    local_mean_threshold,
+    otsu_threshold,
+    sauvola_threshold,
 )
 from .tracking import IoUTracker, linear_assignment
 
@@ -83,7 +92,18 @@ __all__ = [
     # hough
     "hough_lines",
     "hough_line_segments",
+    "hough_circles",
     "draw_line_segments",
+    # threshold
+    "otsu_threshold",
+    "binary_threshold",
+    "local_mean_threshold",
+    "sauvola_threshold",
+    # matching
+    "ncc_map",
+    "match_template",
+    "match_template_multiscale",
+    "find_peaks",
     # detection
     "bbox_iou",
     "iou_matrix",

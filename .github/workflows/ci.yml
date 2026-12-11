@@ -54,6 +54,7 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: |
           python examples/demo.py
+          python examples/demo_measure.py
           python projects/ir_small_target/demo.py
           python projects/doc_scan/demo.py
           python projects/motion_detect/demo.py
