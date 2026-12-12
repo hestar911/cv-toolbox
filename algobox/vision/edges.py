@@ -18,6 +18,7 @@ from __future__ import annotations
 import numpy as np
 
 from .filters import convolve2d, gaussian_blur
+from .threshold import otsu_threshold
 
 # Sobel 核：分别检测垂直/水平边缘
 SOBEL_X = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=np.float64)
@@ -109,24 +110,33 @@ def canny(
     low_threshold: float = 20.0,
     high_threshold: float = 60.0,
     sigma: float = 1.0,
+    auto_threshold: bool = False,
+    low_ratio: float = 0.5,
 ) -> np.ndarray:
     """Canny 边缘检测完整流程。
 
     Args:
         image: 输入图像（灰度或 RGB）。
-        low_threshold: 弱边缘阈值，低于它直接丢弃。
-        high_threshold: 强边缘阈值，高于它直接保留。
+        low_threshold: 弱边缘阈值，低于它直接丢弃（``auto_threshold`` 时被忽略）。
+        high_threshold: 强边缘阈值，高于它直接保留（``auto_threshold`` 时被忽略）。
         sigma: 高斯平滑的标准差。
+        auto_threshold: 用 **Otsu** 在"非极大值抑制后的梯度幅值"直方图上自动定
+            高阈值，低阈值取 ``high × low_ratio``。适合不想按图调参的场景。
+        low_ratio: 自动模式下低/高阈值之比，默认 0.5（OpenCV 常见比例 2:1~3:1）。
 
     Returns:
         与输入同尺寸的 ``bool`` 边缘图。
 
     Raises:
         ValueError: 阈值大小关系不合理时。
-    """
-    if not (0 < low_threshold < high_threshold):
-        raise ValueError("阈值需满足 0 < low_threshold < high_threshold")
 
+    Note:
+        自动阈值的原理与局限：对 NMS 后的幅值图做 Otsu，等价于假设"边缘像素"
+        与"非边缘像素"是两个峰。这个假设**在纹理丰富的图上不成立**（幅值分布
+        是长尾而不是双峰），Otsu 会把阈值推到偏低处，边缘变密、噪点变多。
+        因此自动模式适合"结构简单、对比度高"的图；工业检测这类场景仍建议
+        手动标定双阈值（和顶帽的结构元一样，超参对结果的影响远大于算法选择）。
+    """
     gray = _to_gray(image)
     # 第 1 步：高斯平滑降噪（核尺寸随 sigma 自适应，保证覆盖 ±3σ）
     ksize = max(3, int(round(sigma * 6)) | 1)
@@ -137,6 +147,21 @@ def canny(
 
     # 第 3 步：非极大值抑制，得到单像素宽的候选边缘
     thin = _non_max_suppression(mag, direction)
+
+    if auto_threshold:
+        # 平坦图像的梯度只有浮点残差（~1e-14），Otsu 会把阈值定在这个残差上，
+        # 于是"所有像素都 ≥ 阈值"→ 满屏边缘。这类退化要显式挡掉。
+        if float(thin.max()) <= 1e-9:
+            return np.zeros(thin.shape, dtype=bool)
+        # Otsu 的输入被内部拉伸到 0~255，所以这里要拿回原尺度的阈值，
+        # 才能和 thin（原尺度幅值）比较
+        high_threshold = otsu_threshold(thin, return_original_scale=True)
+        low_threshold = high_threshold * low_ratio
+        if high_threshold <= 0:
+            return np.zeros(thin.shape, dtype=bool)
+
+    if not (0 < low_threshold < high_threshold):
+        raise ValueError("阈值需满足 0 < low_threshold < high_threshold")
 
     # 第 4 步：双阈值。先分出强/弱边缘
     strong = thin >= high_threshold

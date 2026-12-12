@@ -13,6 +13,7 @@ import numpy as np
 
 from algobox.vision import (
     binary_threshold,
+    canny,
     find_peaks,
     hough_circles,
     local_mean_threshold,
@@ -306,6 +307,56 @@ class TestHoughCircles(unittest.TestCase):
         for _, _, r, _ in found:
             self.assertGreaterEqual(r, 5)
             self.assertLessEqual(r, 8)
+
+
+class TestCannyAutoThreshold(unittest.TestCase):
+    """Canny 的 Otsu 自动双阈值。"""
+
+    @staticmethod
+    def _rect_image(noise: float = 3.0) -> np.ndarray:
+        """亮矩形 + 轻微噪声：结构简单、双峰明显，正是自动阈值该奏效的场景。"""
+        img = np.full((120, 160), 40.0)
+        img[30:80, 40:120] = 200.0
+        return img + np.random.default_rng(0).normal(0.0, noise, img.shape)
+
+    def test_auto_matches_manual_order_of_magnitude(self) -> None:
+        """自动阈值挑出的边缘量应与手工 20/60 同量级（不是满屏或空白）。"""
+        img = self._rect_image()
+        manual = int(canny(img, low_threshold=20.0, high_threshold=60.0).sum())
+        auto = int(canny(img, auto_threshold=True).sum())
+        self.assertGreater(auto, 0)
+        self.assertGreater(auto, manual * 0.5)
+        self.assertLess(auto, manual * 2.0)
+
+    def test_auto_finds_rectangle_edges(self) -> None:
+        """自动阈值必须抓到矩形的四条边（上下边中心点附近应有边缘）。"""
+        img = self._rect_image(noise=1.0)
+        edges = canny(img, auto_threshold=True)
+        # 上边 y≈30，x 取矩形中线
+        self.assertTrue(edges[28:33, 78:82].any(), "矩形上边丢失")
+        self.assertTrue(edges[77:82, 78:82].any(), "矩形下边丢失")
+
+    def test_flat_image_yields_no_edges(self) -> None:
+        """平坦图：梯度只有浮点残差，自动阈值不能退化成"满屏都是边缘"。"""
+        for value in (0.0, 128.0, 1.0):
+            img = np.full((32, 32), value)
+            self.assertEqual(int(canny(img, auto_threshold=True).sum()), 0)
+
+    def test_default_still_manual(self) -> None:
+        """默认行为必须保持原样（向后兼容）：等价于显式传 20/60。"""
+        img = self._rect_image()
+        np.testing.assert_array_equal(canny(img), canny(img, low_threshold=20.0, high_threshold=60.0))
+
+    def test_low_ratio_monotonic(self) -> None:
+        """低阈值比例越小，保留的弱边缘越多 ⇒ 边缘像素数不减少。"""
+        img = self._rect_image(noise=6.0)
+        loose = int(canny(img, auto_threshold=True, low_ratio=0.2).sum())
+        tight = int(canny(img, auto_threshold=True, low_ratio=0.9).sum())
+        self.assertGreaterEqual(loose, tight)
+
+    def test_bad_manual_thresholds_still_raise(self) -> None:
+        with self.assertRaises(ValueError):
+            canny(np.zeros((10, 10)), low_threshold=50.0, high_threshold=10.0)
 
 
 if __name__ == "__main__":

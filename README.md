@@ -20,6 +20,8 @@
 | `cv2.Canny(...)` | 能写出 NMS 的方向量化与双阈值滞后连接 |
 | `cv2.HoughLines(...)` | 能推导 (ρ,θ) 点—线对偶、实现参数空间投票 |
 | `cv2.dnn.NMSBoxes(...)` | 能手推 IoU、实现抑制逻辑与 Soft-NMS 衰减 |
+| `cv2.cornerSubPix(...)` | 能写出"梯度正交"的法方程，解释为什么不能用二次曲面拟合鞍点 |
+| `cv2.calibrateCamera(...)` | 能推导绝对二次曲线约束、从单应分解位姿、手写 LM 最小化重投影误差 |
 | 各类 SORT 实现 | 能手写匈牙利算法做二分图匹配，并推导卡尔曼预测/更新与马氏门控 |
 
 面试时这两种能力的差别，通常就是"用过"和"懂"的差别。
@@ -34,7 +36,9 @@
 | **二值化阈值** | `vision.threshold` | Otsu 大津法、局部均值、Sauvola（积分图 O(1)） |
 | 形态学处理 | `vision.morphology` | 腐蚀、膨胀、开闭运算 |
 | 轮廓检测 | `vision.morphology` | 连通域标记（并查集两遍扫描）+ 外接框 |
-| 边缘检测 | `vision.edges` | Sobel 梯度、Canny、LoG |
+| 边缘检测 | `vision.edges` | Sobel 梯度、Canny（**可接 Otsu 自动阈值**）、LoG |
+| **角点检测** | `vision.corners` | Harris / Shi-Tomasi、X 角点四象限校验、**亚像素精化（梯度正交）** |
+| **相机标定** | `projects/camera_calib` | 归一化 DLT 单应、张正友内参、LM 重投影优化、去畸变 |
 | **Hough 变换** | `vision.hough` | 直线投票、**圆检测（含梯度约束）**、峰值提取、线段还原 |
 | **模板匹配** | `vision.matching` | NCC 响应图（FFT / 直接卷积双路径）、多尺度、峰值抑制 |
 | 目标检测后处理 | `vision.detection` | IoU 矩阵、NMS、Soft-NMS |
@@ -54,7 +58,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（163 个用例）
+# 跑测试（196 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 
@@ -104,9 +108,9 @@ Pd–Fa 曲线（5 个工作点 × 3 个数据集），而不是挑一个"最优
 python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted --baseline
 ```
 
-## 四个完整项目 `projects/`
+## 五个完整项目 `projects/`
 
-算法算子之外，仓库里还有四个**端到端小项目**，把算子串成能解决实际问题的流水线，
+算法算子之外，仓库里还有五个**端到端小项目**，把算子串成能解决实际问题的流水线，
 并用带真值的合成数据 / 公开数据集给出可验证指标。详见 [`projects/README.md`](projects/README.md)。
 
 | 项目 | 解决的问题 | 客观指标 | 对照方法 |
@@ -115,12 +119,14 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | [`doc_scan`](projects/doc_scan/) | 手机拍文档拍成梯形，自动掰正 | 角点误差 **0.04 px**，PSNR 23.4 dB / SSIM 0.91 | 极值角点法 PSNR 14.5 dB |
 | [`motion_detect`](projects/motion_detect/) | 固定机位视频的运动目标检测与跨帧关联 | 背景误差 0.70 灰度级，**2 目标 2 轨迹无跳变** | 滑动平均背景（鬼影，虚警 3.2）、帧差法 |
 | [`motion_detect/demo_sort`](projects/motion_detect/demo_sort.py) | 遮挡导致检测中断时，跟踪 ID 跳变 | 遮挡 5 帧后 **IDSW 1→0、Frag 1→0** | 纯 IoU 关联（无卡尔曼预测） |
+| [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px） |
 
 ```bash
 python projects/ir_small_target/demo.py    # 顶帽 + CFAR 阈值
 python projects/doc_scan/demo.py           # 单应变换 + 直线拟合求交
 python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
 python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹配
+python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 去畸变
 ```
 
 ## 目录结构
@@ -132,7 +138,8 @@ cv-toolbox/
 │   │   ├── filters.py      滤波（可分离卷积、双边）
 │   │   ├── threshold.py    Otsu / 局部均值 / Sauvola
 │   │   ├── morphology.py   形态学 + 连通域 + 外接框
-│   │   ├── edges.py        Sobel / Canny / LoG
+│   │   ├── edges.py        Sobel / Canny（含 Otsu 自动阈值）/ LoG
+│   │   ├── corners.py      Harris / Shi-Tomasi + X 角点校验 + 亚像素精化
 │   │   ├── hough.py        Hough 直线 + 圆检测
 │   │   ├── matching.py     NCC 模板匹配（FFT/直接双路径）+ 多尺度
 │   │   ├── detection.py    IoU / NMS / AP / mAP
@@ -143,16 +150,19 @@ cv-toolbox/
 │   ├── search/           # 二分及变体
 │   ├── graphs/           # Dijkstra、拓扑排序
 │   └── dp/               # 动态规划题解
-├── projects/             # ★ 四个端到端项目（详见 projects/README.md）
+├── projects/             # ★ 五个端到端项目（详见 projects/README.md）
 │   ├── ir_small_target/    红外小目标检测：顶帽 + CFAR 阈值
 │   │   ├── dataset_eval.py   真实数据集评测（NUAA / IRSTD-1k / NUDT）
 │   │   └── results/          实测结果与 Pd–Fa 曲线
 │   ├── doc_scan/           文档透视矫正：单应变换 + 直线拟合
-│   └── motion_detect/      运动目标检测：背景建模 + IoU 跟踪
-│       ├── kalman.py         8 维线性卡尔曼（常量速度模型）
-│       ├── sort_tracker.py   SORT：预测 + 两阶段匹配 + 马氏门控
-│       └── track_metrics.py  MOTA / IDSW / MT / ML / Frag
-├── tests/                # 163 个单元测试（含指标、卡尔曼性质、积分图对齐的断言）
+│   ├── motion_detect/      运动目标检测：背景建模 + IoU 跟踪
+│   │   ├── kalman.py         8 维线性卡尔曼（常量速度模型）
+│   │   ├── sort_tracker.py   SORT：预测 + 两阶段匹配 + 马氏门控
+│   │   └── track_metrics.py  MOTA / IDSW / MT / ML / Frag
+│   └── camera_calib/       相机标定：张正友 + 畸变矫正
+│       ├── calib.py          DLT 单应 / 内参线性解 / LM 精修 / 去畸变
+│       └── synthetic.py      逆向光线追踪渲染棋盘格（提供真值）
+├── tests/                # 196 个单元测试（含指标、卡尔曼性质、标定精度、积分图对齐的断言）
 ├── examples/
 │   ├── demo.py             端到端流水线演示
 │   └── demo_measure.py     光照不均下的定位演示（阈值 / 模板匹配 / 圆检测）
@@ -181,6 +191,61 @@ cv-toolbox/
 
 Canny 四步齐全：高斯平滑 → Sobel 梯度 → 沿梯度方向的非极大值抑制（按 0/45/90/135°
 四个方向量化）→ 双阈值 + BFS 滞后连接。另有 LoG 用于跨尺度斑点检测。
+
+双阈值可以手动给，也可以 `auto_threshold=True` 让 **Otsu 在 NMS 后的幅值图上**
+自动定高阈值、低阈值取 `high × low_ratio`。局限写在函数 docstring 里：Otsu 假定
+"边缘/非边缘"是两个峰，纹理丰富的图上幅值分布是长尾而不是双峰，自动阈值会偏松。
+另外平坦图的幅值只剩浮点残差（~1e-14），Otsu 会把阈值定在残差上导致"满屏边缘"，
+代码里显式挡掉了这个退化分支（测试里有对应用例）。
+
+### 角点 `vision.corners`
+
+| 函数 | 说明 |
+|------|------|
+| `harris_response` | `det(M) − k·trace(M)²`，一个标量打分，带经验常数 `k` |
+| `shi_tomasi_response` | `min(λ1, λ2)`，少一个超参，对棋盘格这类对称角点更稳 |
+| `corner_peaks` | 相对阈值 + 邻域极大 + 最小间距贪心抑制，按响应降序返回 |
+| `filter_x_corners` | 四象限极性校验，剔除棋盘格外边界上的 **T 型交点** |
+| `refine_subpixel` | 梯度正交迭代（`cornerSubPix` 同款），全部点批量解 2×2 方程 |
+
+三处值得说的细节：
+
+- **响应函数不是"越大越准"**。棋盘格外边界上有一圈 T 型交点（三格同色、一格异色），
+  Shi-Tomasi 响应和真正的 X 角点几乎一样大。按响应取前 N 个必然混进它们，
+  而网格标号只要错一个点就整张图作废。结构上的区别只有**极性**：X 角点两条对角线
+  同色、相邻异色；T 型交点做不到。所以用四个象限的相对灰度做校验，对旋转/透视/缩放
+  都不敏感。
+- **亚像素不能靠二次曲面拟合**。角点处灰度是鞍点，二次拟合会退化。`cornerSubPix`
+  的做法是解"窗口内所有梯度都垂直于到角点的连线"，这是一个 2×2 线性方程组，
+  迭代 3~5 次收敛。实测把 2.4 px 的像素级偏差压到 **0.01~0.05 px**。
+- **退化处理**。梯度矩阵秩不足（平坦区/纯边缘）时方程组奇异，这类点保持原坐标不动，
+  判据是行列式相对 `trace²` 过小——直接 `solve` 会得到几百像素的乱跳。
+
+### 相机标定 `projects/camera_calib`
+
+张正友标定法手写实现，四步对应四个模块函数：
+
+| 步骤 | 函数 | 关键点 |
+|---|---|---|
+| 每视角单应 | `homography_dlt` | **Hartley 归一化**：不平移缩放的话设计矩阵条件数上 10⁶，SVD 解不可信 |
+| 内参线性解 | `zhang_intrinsics` | 绝对二次曲线 `v_ij` 约束 → 6 元 `B` → 闭式反解 `fx,fy,cx,cy` |
+| 外参分解 | `extrinsics_from_homography` | `K⁻¹h` 的三列不正交，SVD 投影回 SO(3)，`det=+1` |
+| 重投影优化 | `calibrate` (LM) | 数值雅可比；阻尼项在"高斯-牛顿"与"梯度下降"间自动切换 |
+
+去畸变用**逆向映射**（遍历目标像素 → 反算源坐标 → 双线性取值），正向映射会留空洞。
+畸变模型没有解析反函数，用不动点迭代 `x ← x_d / (1 + k1r² + k2r⁴)` 反解。
+
+实测（合成数据，有真值，见 `camera_calib/demo.py`）：
+
+| 方法 | fx | fy | cx | cy | RMS/px |
+|---|---|---|---|---|---|
+| 真值 | 800.0 | 760.0 | 318.0 | 243.0 | — |
+| 线性张正友 | 808.6 | 770.1 | 316.6 | 243.5 | 0.473 |
+| +LM（不含畸变） | 810.1 | 771.5 | 317.4 | 243.7 | 0.435 |
+| **+LM（解 k1,k2）** | **800.6** | **760.5** | **318.5** | **244.3** | **0.165** |
+
+去掉畸变项，RMS 就降不下去——残差里剩下的全是畸变，这就是"为什么必须做非线性精修"。
+去畸变后与理想渲染图相比 PSNR 从 21.5 dB 升到 33.4 dB、SSIM 0.911→0.991。
 
 ### 阈值 `vision.threshold`
 
@@ -262,7 +327,16 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
   "输出矩形框 vs 输出像素掩码"的口径差异，**不可直接横向比较**（详见 RESULTS.md 第 6 节）。
 - **传统算子的超参必须按场景标定**：顶帽结构元尺寸与阈值系数 k 都要对着验证集调，
   没有跨数据集通用值。这是它相对深度学习的结构性劣势，实测见 RESULTS.md 第 3、4 节。
-- **Canny 仍用手动阈值**：`otsu_threshold` 已实现，但尚未接入 `canny` 的双阈值。
+- **Canny 的自动阈值只在简单结构上可靠**：Otsu 假设幅值直方图双峰，纹理图上会偏松；
+  工业检测仍建议手动标定双阈值。
+- **畸变模型只有径向 k1、k2**：不含切向 `p1,p2` 与高阶 `k3`，手机广角镜头离轴处残差
+  会偏大。`k2` 与 `k1` 强相关，8 视角下相对误差能到 100% 量级（虽然矫正效果不受影响），
+  要分离它们得让靶标铺到画面四角、并增加视角。
+- **棋盘格标号依赖"正立拍摄"**：`label_checkerboard` 用四极点 + 单应反查，只处理靶标
+  大致正立的情形；翻面拍摄需要 OpenCV `findChessboardCorners` 那种基于角点黑白极性
+  的自动消歧。
+- **标定是平面靶标**：只能约束到平面单应能覆盖的自由度，不能标定镜头与传感器
+  不平行（切向畸变），也不能标定卷帘快门。
 - **SSIM 未做多尺度**：MS-SSIM 未实现。
 - **卡尔曼是线性模型**：只建模匀速运动，目标急转弯/加速时会外推失准。非线性场景
   需换 EKF/UKF；SORT 也未接外观特征（那是 DeepSORT 的范畴）。
@@ -277,11 +351,18 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - [x] 实现 Otsu 自适应二值化 + 局部均值 / Sauvola
 - [x] 补充 Hough 圆检测（含梯度约束投票）
 - [x] 实现 NCC 模板匹配（双路径 + 多尺度）
+- [x] Canny 双阈值接 Otsu 自动模式
+- [x] Harris / Shi-Tomasi 角点 + 亚像素精化 + 张正友标定
 - [ ] 用外观特征（ReID）扩展为 DeepSORT，进一步压 IDSW
+- [ ] 加入切向畸变 `p1,p2` 与 `k3`，支持鱼眼/广角镜头
+- [ ] 单目位姿估计（solvePnP）与手眼标定
 
 ## 参考
 
 - Canny, J. (1986). *A Computational Approach to Edge Detection.*
+- Harris, C. & Stephens, M. (1988). *A Combined Corner and Edge Detector.*
+- Shi, J. & Tomasi, C. (1994). *Good Features to Track.*
+- Zhang, Z. (2000). *A Flexible New Technique for Camera Calibration.*
 - Wang, Z. et al. (2004). *Image Quality Assessment: From Error Visibility to Structural Similarity.*
 - Bewley, A. et al. (2016). *Simple Online and Realtime Tracking (SORT).*
 - Bodla, N. et al. (2017). *Soft-NMS — Improving Object Detection with One Line of Code.*

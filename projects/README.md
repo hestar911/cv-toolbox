@@ -1,6 +1,6 @@
 # 示例项目
 
-四个**完整可运行**的小项目，共用 `algobox` 的底层算子，全部纯 NumPy。其中红外项目
+五个**完整可运行**的小项目，共用 `algobox` 的底层算子，全部纯 NumPy。其中红外项目
 已在**公开数据集**上完成评测；其余项目的输入由代码合成，但同样带真值、带指标断言，
 不是"跑通就行"。
 
@@ -10,6 +10,7 @@
 | [`doc_scan`](doc_scan/) | 手机拍文档拍成梯形，需要掰正 | Sobel 边缘、连通域定位、直线拟合求交、单应变换、双线性重采样 | 角点误差 0.04 px，矫正后 PSNR 23.4 dB / SSIM 0.91 |
 | [`motion_detect`](motion_detect/) | 固定机位视频里的运动目标检测与跨帧关联 | 时间中位数背景建模、背景差分、闭运算、IoU + 匈牙利跟踪 | 背景建模误差 0.70 灰度级，2 个目标各得 1 条稳定轨迹 |
 | [`motion_detect/demo_sort`](motion_detect/demo_sort.py) | 遮挡导致检测中断，跟踪 ID 跳变 | 8 维卡尔曼预测、两阶段匹配、马氏距离门控 | 遮挡 5 帧后 **IDSW 1→0**、Frag 1→0 |
+| [`camera_calib`](camera_calib/) | 内参与镜头畸变未知，像素坐标不能当物理量用 | Shi-Tomasi 角点、X 角点极性校验、亚像素精化、归一化 DLT、张正友内参、LM 重投影优化、逆向映射去畸变 | 角点 0.15 px；内参 fx 0.08% / fy 0.06%；RMS 0.165 px；去畸变 PSNR 21.5→33.4 dB |
 
 ## 运行方式
 
@@ -19,6 +20,7 @@ python projects/ir_small_target/demo.py
 python projects/doc_scan/demo.py
 python projects/motion_detect/demo.py
 python projects/motion_detect/demo_sort.py
+python projects/camera_calib/demo.py
 
 # 真实数据集评测（需要本地有数据集，路径用 --data-root 指定）
 python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted --baseline
@@ -44,7 +46,9 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 **② 每个项目都保留了"朴素对照"。**
 红外项目对比了不用顶帽的全局阈值法（真实数据上差 20~40 个 Pd 点）；文档项目对比了
 极值角点 vs 直线拟合精修；运动项目对比了滑动平均背景、帧差法，以及**有/无卡尔曼预测**
-两种关联（IDSW 1 vs 0）。对照组的意义是说明**这些技术点为什么必要**，而不只是罗列 API。
+两种关联（IDSW 1 vs 0）；标定项目对比了"线性张正友 → LM 只修内参 → LM 连畸变一起解"
+三档（RMS 0.47 → 0.44 → 0.17 px）。对照组的意义是说明**这些技术点为什么必要**，
+而不只是罗列 API。
 
 **③ 记录了踩过的坑。**
 - 积分图求窗口均值必须用**四个角**组合，只减左上角会算成 L 形区域面积
@@ -62,6 +66,16 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
   建进背景，凭空多出一条重复轨迹——见 `motion_detect/synthetic.py`；
 - 卡尔曼滤波器必须**先在连续若干帧上 update** 才学得到速度；只用一帧初始化然后
   一直 predict，速度恒为 0，预测框原地不动（演示脚本第一版就栽在这里）。
+- **内角点不在棋盘外边界上**：把靶标点写成 `(i·s, j·s)` 会让首行首列的内角点正好落在
+  棋盘边缘上，那些点是"三同一异"的 T 型交点而不是 X 角点，极性校验会正确地拒掉它们
+  ——表现为"40 个角点只检出 28 个"，网格直接排不满。正确写法是 `((i+1)·s, (j+1)·s)`。
+- **渲染不加抗锯齿，极性判据会失效**：1×1 采样的硬边界混叠会让象限采样点落在过渡带上，
+  同一张图有时检出 40 个、有时 34 个（`supersample=2` 后稳定 40）。
+- **网格标号的行列顺序**：`(i, j)` 的行优先键是 `i·cols + j`，写成 `i·rows + j` 在
+  非方阵棋盘上会静默错位，标定还能跑出"收敛"的结果，只是内参全错。
+- **加畸变要喂像素坐标，不是归一化坐标**：`distort_points` 内部会自己做
+  `(u−cx)/fx`，把归一化值传进去等于又除了一次焦距，整幅图缩到左上角一小块。
+  这个 bug 不会报错，只会让去畸变的 PSNR 从 33 dB 掉到 12 dB。
 
 ## 已知局限
 
@@ -70,3 +84,4 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | 红外小目标 | 只输出矩形框，像素 IoU 天然低于分割网络，不可直接横向比较；阈值与结构元尺寸仍需按场景标定；无语义信息，地物高反（屋顶、车灯）无法与小目标区分 |
 | 文档矫正 | 假设文档是画面中最大的高对比结构；强阴影/深色桌面会失效；未做去阴影与二值化 |
 | 运动检测 | 需固定机位；静止目标会被背景吸收；卡尔曼只建模匀速运动，急转弯/加速时外推失准 |
+| 相机标定 | 只建模径向畸变 `k1,k2`（无切向 `p1,p2`、无 `k3`），广角/鱼眼不适用；`k2` 与 `k1` 强相关，8 视角下几乎不可分离；网格标号假设靶标正立拍摄；标定靶标是平面，卷帘快门与镜头-传感器不平行无法标定 |

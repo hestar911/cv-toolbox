@@ -10,6 +10,7 @@
                                              │
                           hough ◀────────────┘ 直线检测
                                              │
+                     corners ──▶ 亚像素角点 ──▶ 标定 / 位姿
     检测框 ──detection──▶ NMS / mAP ──tracking──▶ 轨迹
     恢复图 ──metrics──────▶ PSNR / SSIM
 
@@ -18,7 +19,8 @@
 * :mod:`~algobox.vision.filters`     —— 均值/高斯/中值/双边滤波、锐化
 * :mod:`~algobox.vision.threshold`   —— Otsu、局部均值、Sauvola 阈值
 * :mod:`~algobox.vision.morphology`  —— 腐蚀/膨胀/开闭、连通域标记、外接框
-* :mod:`~algobox.vision.edges`       —— Sobel 梯度、Canny、LoG
+* :mod:`~algobox.vision.edges`       —— Sobel 梯度、Canny（含 Otsu 自动阈值）、LoG
+* :mod:`~algobox.vision.corners`     —— Harris / Shi-Tomasi、X 角点校验、亚像素精化
 * :mod:`~algobox.vision.hough`       —— Hough 直线 / 圆检测
 * :mod:`~algobox.vision.matching`    —— NCC 模板匹配、多尺度、峰值提取
 * :mod:`~algobox.vision.detection`   —— IoU、NMS、Soft-NMS、AP/mAP
@@ -28,6 +30,13 @@
 
 from __future__ import annotations
 
+from .corners import (
+    corner_peaks,
+    filter_x_corners,
+    harris_response,
+    refine_subpixel,
+    shi_tomasi_response,
+)
 from .detection import (
     average_precision,
     bbox_iou,
@@ -89,6 +98,12 @@ __all__ = [
     "sobel_gradients",
     "canny",
     "laplacian_of_gaussian",
+    # corners
+    "harris_response",
+    "shi_tomasi_response",
+    "corner_peaks",
+    "filter_x_corners",
+    "refine_subpixel",
     # hough
     "hough_lines",
     "hough_line_segments",
