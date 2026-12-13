@@ -48,7 +48,7 @@
 | **模板匹配** | `vision.matching` | NCC 响应图（FFT / 直接卷积双路径）、多尺度、峰值抑制 |
 | 目标检测后处理 | `vision.detection` | IoU 矩阵、NMS、Soft-NMS |
 | 检测评测 | `vision.detection` | AP / mAP（COCO 风格 all-point 插值） |
-| 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT** |
+| 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）** |
 | 跟踪评测 | `projects/motion_detect` | MOTA / IDSW / Frag / MT / ML |
 | 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM（超分、去噪评测） |
 | 基础算法功底 | `algobox.*` | 并查集、堆、排序、二分、图算法、DP |
@@ -63,7 +63,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（233 个用例）
+# 跑测试（255 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 # CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
@@ -125,6 +125,7 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | [`doc_scan`](projects/doc_scan/) | 手机拍文档拍成梯形，自动掰正 | 角点误差 **0.04 px**，PSNR 23.4 dB / SSIM 0.91 | 极值角点法 PSNR 14.5 dB |
 | [`motion_detect`](projects/motion_detect/) | 固定机位视频的运动目标检测与跨帧关联 | 背景误差 0.70 灰度级，**2 目标 2 轨迹无跳变** | 滑动平均背景（鬼影，虚警 3.2）、帧差法 |
 | [`motion_detect/demo_sort`](projects/motion_detect/demo_sort.py) | 遮挡导致检测中断时，跟踪 ID 跳变 | 遮挡 5 帧后 **IDSW 1→0、Frag 1→0** | 纯 IoU 关联（无卡尔曼预测） |
+| [`motion_detect/demo_deepsort`](projects/motion_detect/demo_deepsort.py) | 目标在遮挡期间**减速**，位置线索完全失效 | 遮挡 24 帧后 **IDSW 1→0**（IoU 与 SORT 各断 1 次） | 纯 IoU 关联、SORT（无外观特征） |
 | [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px） |
 | [`pose_estimate`](projects/pose_estimate/) | 两视图相对位姿、已知三维点的绝对位姿、相机与机械臂的外参 | 位姿旋转误差 **0.03°**（0.5 px 噪声）、三角化 PSNR 级精度、双目矫正行坐标差 **1.7e-13 px**、手眼 **0.25°/1.6 mm** | 未归一化 8 点法（2 px 噪声下旋转差 4.6 倍）、纯 DLT（噪声下差一个量级）、无 RANSAC（30% 外点直接崩） |
 
@@ -133,6 +134,7 @@ python projects/ir_small_target/demo.py    # 顶帽 + CFAR 阈值
 python projects/doc_scan/demo.py           # 单应变换 + 直线拟合求交
 python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
 python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹配
+python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 去畸变
 python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
 ```
@@ -164,7 +166,7 @@ cv-toolbox/
 │   │   ├── dataset_eval.py   真实数据集评测（NUAA / IRSTD-1k / NUDT）
 │   │   └── results/          实测结果与 Pd–Fa 曲线
 │   ├── doc_scan/           文档透视矫正：单应变换 + 直线拟合
-│   ├── motion_detect/      运动目标检测：背景建模 + IoU 跟踪
+│   ├── motion_detect/      运动目标检测：背景建模 + IoU / SORT / DeepSORT 跟踪
 │   │   ├── kalman.py         8 维线性卡尔曼（常量速度模型）
 │   │   ├── sort_tracker.py   SORT：预测 + 两阶段匹配 + 马氏门控
 │   │   └── track_metrics.py  MOTA / IDSW / MT / ML / Frag
@@ -174,7 +176,7 @@ cv-toolbox/
 │   └── pose_estimate/      多视图几何：对极约束 + PnP + 立体测距 + 手眼标定
 │       ├── scene.py          带真值的合成场景（两视图 / 深度层 / AX=XB）
 │       └── demo.py           六节演示（每节都有真值指标与对照方法）
-├── tests/                # 233 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解断言）
+├── tests/                # 255 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解断言）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -394,7 +396,9 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
   不平行（切向畸变），也不能标定卷帘快门。
 - **SSIM 未做多尺度**：MS-SSIM 未实现。
 - **卡尔曼是线性模型**：只建模匀速运动，目标急转弯/加速时会外推失准。非线性场景
-  需换 EKF/UKF；SORT 也未接外观特征（那是 DeepSORT 的范畴）。
+  需换 EKF/UKF。DeepSORT 已接外观特征（`projects/motion_detect/deepsort.py`），
+  但用的是手工 HSV 直方图而非 CNN ReID：同色多人、换装、严重形变下差距明显，
+  且没有做外观/位置的 λ 加权混合代价。
 - **单目尺度不可观**：从 `E` 恢复的 `t` 只有方向（单位向量），平移的真实长度必须靠
   已知基线或外部测距给出。三角化与 PnP 的尺度则依赖 `K` 的准确度。
 - **最小解算器仍是 8 点 / 6 点**：没实现 5 点法（Nistér）与 P3P/EPnP。外点率超过
@@ -420,7 +424,8 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - [x] 对极几何（8 点法 + RANSAC）、本质矩阵分解、三角化、双目立体矫正
 - [ ] 加 5 点法（Nistér）与 P3P，把高外点率下的采样成本降下来
 - [ ] 光束法平差（BA）+ 增量式 SfM，把多视图位姿与结构联合优化
-- [ ] 用外观特征（ReID）扩展为 DeepSORT，进一步压 IDSW
+- [x] 用外观特征扩展为 DeepSORT（手工 HSV 直方图 + 级联匹配），压 IDSW
+- [ ] 把手工外观特征换成 CNN ReID（128 维），并做外观/位置的 λ 加权的混合代价
 - [ ] 加入切向畸变 `p1,p2` 与 `k3`，支持鱼眼/广角镜头
 
 ## 参考
@@ -433,6 +438,7 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - Tsai, R. & Lenz, R. (1989). *A New Technique for Fully Autonomous and Efficient 3D Robotics Hand/Eye Calibration.*
 - Wang, Z. et al. (2004). *Image Quality Assessment: From Error Visibility to Structural Similarity.*
 - Bewley, A. et al. (2016). *Simple Online and Realtime Tracking (SORT).*
+- Wojke, N. et al. (2017). *Simple Online and Realtime Tracking with a Deep Association Metric (DeepSORT).*
 - Bodla, N. et al. (2017). *Soft-NMS — Improving Object Detection with One Line of Code.*
 
 ## 许可

@@ -180,9 +180,22 @@ class SORTTracker:
     # 关联：IoU 代价 + 匈牙利 + 马氏门控
     # ------------------------------------------------------------------ #
     def _associate(
-        self, tracks: list[SortTrack], dets: np.ndarray
+        self,
+        tracks: list[SortTrack],
+        dets: np.ndarray,
+        cost: np.ndarray | None = None,
+        gate_iou: bool = True,
     ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
         """在给定轨迹组与检测之间做一次带门控的一对一匹配。
+
+        Args:
+            tracks: 参与匹配的轨迹（其 ``box`` 应已做过 predict）。
+            dets: 本帧检测框，``(N, 4)``。
+            cost: 可选的代价矩阵，形状 ``(len(tracks), len(dets))``。为 None 时
+                用 ``1 − IoU``；子类（DeepSORT 的外观级联）可传入外观距离，
+                让同一套匈牙利实现服务两种代价。
+            gate_iou: 是否用 IoU 下限做硬门控。外观代价下不适用（目标遮挡后
+                位移可能很大而 IoU 为零），由调用方置 False。
 
         Returns:
             ``(匹配对, 未匹配轨迹索引, 未匹配检测索引)``。
@@ -195,16 +208,20 @@ class SORTTracker:
         track_boxes = np.stack([t.box for t in tracks])
         iou = iou_matrix(track_boxes, dets)
 
-        # 代价矩阵：1 - IoU。匈牙利算法求总代价最小的分配
-        pairs = linear_assignment(1.0 - iou)
+        # 代价矩阵：默认 1 - IoU。匈牙利算法求总代价最小的分配
+        matrix = 1.0 - iou if cost is None else np.asarray(cost, dtype=np.float64)
+        pairs = linear_assignment(matrix)
 
         matched: list[tuple[int, int]] = []
         unmatched_t = set(range(n_t))
         unmatched_d = set(range(n_d))
 
         for t, d in pairs:
-            # 条件一：IoU 必须够高
-            if iou[t, d] < self.iou_threshold:
+            # 条件一：IoU 必须够高（外观代价模式下跳过这一条）
+            if gate_iou and iou[t, d] < self.iou_threshold:
+                continue
+            # 条件一·补：代价达到上界（1.0）意味着"完全不像"，直接拒绝
+            if cost is not None and matrix[t, d] >= 1.0:
                 continue
             # 条件二（可选）：马氏距离门控，挡住"位置离谱但 IoU 尚可"的配对
             if self.use_gating:

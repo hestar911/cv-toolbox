@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from .appearance import AppearanceGallery, bhattacharyya, color_histogram, describe_boxes
+from .appearance_scene import make_slowdown_clip
+from .deepsort import DeepSortTracker, DeepSortTrack
 from .kalman import KalmanBoxFilter
 from .pipeline import (
     background_subtract,
@@ -30,6 +33,14 @@ __all__ = [
     "KalmanBoxFilter",
     "SORTTracker",
     "SortTrack",
+    # 外观特征 + DeepSORT 级联
+    "AppearanceGallery",
+    "bhattacharyya",
+    "color_histogram",
+    "describe_boxes",
+    "DeepSortTracker",
+    "DeepSortTrack",
+    "make_slowdown_clip",
     "make_occlusion_sequence",
     "evaluate_tracking",
     "format_tracking_table",
