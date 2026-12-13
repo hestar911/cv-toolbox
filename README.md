@@ -22,6 +22,11 @@
 | `cv2.dnn.NMSBoxes(...)` | 能手推 IoU、实现抑制逻辑与 Soft-NMS 衰减 |
 | `cv2.cornerSubPix(...)` | 能写出"梯度正交"的法方程，解释为什么不能用二次曲面拟合鞍点 |
 | `cv2.calibrateCamera(...)` | 能推导绝对二次曲线约束、从单应分解位姿、手写 LM 最小化重投影误差 |
+| `cv2.findFundamentalMat(...)` | 能写出归一化 8 点法的设计矩阵、解释为什么要强制秩 2、实现 Sampson 距离与自适应 RANSAC |
+| `cv2.recoverPose(...)` | 能推导 `E=[t]×R` 的 4 组分解，并用 cheirality 而非残差来选解 |
+| `cv2.solvePnP(...)` | 能写 6 点 DLT 的线性方程、说清代数误差与像素误差的差别、接 LM 与 RANSAC |
+| `cv2.stereoRectify(...)` | 能推导"极点在无穷远"的共同朝向，解释右相机为什么是 `A·Rᵀ`、以及 `Z=fB/d` 的误差传播 |
+| `cv2.calibrateHandEye(...)` | 能用 Kronecker 积把 `AX=XB` 化成齐次线性方程，并指出单轴运动时的不可观方向 |
 | 各类 SORT 实现 | 能手写匈牙利算法做二分图匹配，并推导卡尔曼预测/更新与马氏门控 |
 
 面试时这两种能力的差别，通常就是"用过"和"懂"的差别。
@@ -58,7 +63,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（196 个用例）
+# 跑测试（231 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 
@@ -108,9 +113,9 @@ Pd–Fa 曲线（5 个工作点 × 3 个数据集），而不是挑一个"最优
 python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted --baseline
 ```
 
-## 五个完整项目 `projects/`
+## 六个完整项目 `projects/`
 
-算法算子之外，仓库里还有五个**端到端小项目**，把算子串成能解决实际问题的流水线，
+算法算子之外，仓库里还有六个**端到端小项目**，把算子串成能解决实际问题的流水线，
 并用带真值的合成数据 / 公开数据集给出可验证指标。详见 [`projects/README.md`](projects/README.md)。
 
 | 项目 | 解决的问题 | 客观指标 | 对照方法 |
@@ -120,6 +125,7 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | [`motion_detect`](projects/motion_detect/) | 固定机位视频的运动目标检测与跨帧关联 | 背景误差 0.70 灰度级，**2 目标 2 轨迹无跳变** | 滑动平均背景（鬼影，虚警 3.2）、帧差法 |
 | [`motion_detect/demo_sort`](projects/motion_detect/demo_sort.py) | 遮挡导致检测中断时，跟踪 ID 跳变 | 遮挡 5 帧后 **IDSW 1→0、Frag 1→0** | 纯 IoU 关联（无卡尔曼预测） |
 | [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px） |
+| [`pose_estimate`](projects/pose_estimate/) | 两视图相对位姿、已知三维点的绝对位姿、相机与机械臂的外参 | 位姿旋转误差 **0.03°**（0.5 px 噪声）、三角化 PSNR 级精度、双目矫正行坐标差 **1.7e-13 px**、手眼 **0.25°/1.6 mm** | 未归一化 8 点法（2 px 噪声下旋转差 4.6 倍）、纯 DLT（噪声下差一个量级）、无 RANSAC（30% 外点直接崩） |
 
 ```bash
 python projects/ir_small_target/demo.py    # 顶帽 + CFAR 阈值
@@ -127,6 +133,7 @@ python projects/doc_scan/demo.py           # 单应变换 + 直线拟合求交
 python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
 python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹配
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 去畸变
+python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
 ```
 
 ## 目录结构
@@ -140,6 +147,7 @@ cv-toolbox/
 │   │   ├── morphology.py   形态学 + 连通域 + 外接框
 │   │   ├── edges.py        Sobel / Canny（含 Otsu 自动阈值）/ LoG
 │   │   ├── corners.py      Harris / Shi-Tomasi + X 角点校验 + 亚像素精化
+│   │   ├── geometry.py     基础/本质矩阵、三角化、PnP、立体矫正、手眼标定
 │   │   ├── hough.py        Hough 直线 + 圆检测
 │   │   ├── matching.py     NCC 模板匹配（FFT/直接双路径）+ 多尺度
 │   │   ├── detection.py    IoU / NMS / AP / mAP
@@ -150,7 +158,7 @@ cv-toolbox/
 │   ├── search/           # 二分及变体
 │   ├── graphs/           # Dijkstra、拓扑排序
 │   └── dp/               # 动态规划题解
-├── projects/             # ★ 五个端到端项目（详见 projects/README.md）
+├── projects/             # ★ 六个端到端项目（详见 projects/README.md）
 │   ├── ir_small_target/    红外小目标检测：顶帽 + CFAR 阈值
 │   │   ├── dataset_eval.py   真实数据集评测（NUAA / IRSTD-1k / NUDT）
 │   │   └── results/          实测结果与 Pd–Fa 曲线
@@ -162,7 +170,10 @@ cv-toolbox/
 │   └── camera_calib/       相机标定：张正友 + 畸变矫正
 │       ├── calib.py          DLT 单应 / 内参线性解 / LM 精修 / 去畸变
 │       └── synthetic.py      逆向光线追踪渲染棋盘格（提供真值）
-├── tests/                # 196 个单元测试（含指标、卡尔曼性质、标定精度、积分图对齐的断言）
+│   └── pose_estimate/      多视图几何：对极约束 + PnP + 立体测距 + 手眼标定
+│       ├── scene.py          带真值的合成场景（两视图 / 深度层 / AX=XB）
+│       └── demo.py           六节演示（每节都有真值指标与对照方法）
+├── tests/                # 231 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解断言）
 ├── examples/
 │   ├── demo.py             端到端流水线演示
 │   └── demo_measure.py     光照不均下的定位演示（阈值 / 模板匹配 / 圆检测）
@@ -246,6 +257,47 @@ Canny 四步齐全：高斯平滑 → Sobel 梯度 → 沿梯度方向的非极�
 
 去掉畸变项，RMS 就降不下去——残差里剩下的全是畸变，这就是"为什么必须做非线性精修"。
 去畸变后与理想渲染图相比 PSNR 从 21.5 dB 升到 33.4 dB、SSIM 0.911→0.991。
+
+### 多视图几何与位姿估计 `vision.geometry`
+
+标定解决"一台相机怎么把三维压成二维"，这一模块解决**多视图**的四件事：
+
+| 任务 | 函数 | 数学核心 |
+|---|---|---|
+| 两视图相对位姿 | `fundamental_8point` / `ransac_fundamental` / `essential_from_fundamental` / `decompose_essential` / `recover_pose` | `x₂ᵀFx₁=0` → 线性解 + 秩 2 投影；`E=K₂ᵀFK₁` 投影到流形 (σ,σ,0)；`E=[t]×R` 的 SVD 分解出 4 组候选 |
+| 三维结构 | `triangulate_dlt` / `reprojection_error` | 每个点解 4×4 齐次方程的零空间（批量 SVD） |
+| 绝对位姿 | `pnp_dlt` / `pnp_refine` / `pnp_ransac` | 归一化像平面上的 6 点 DLT → LM 最小化像素误差 → RANSAC 抗误匹配 |
+| 双目测距 | `rectify_stereo` / `disparity_to_depth` | 共同朝向 `R₁=A, R₂=ARᵀ`，`Z=fB/d` |
+| 相机 ↔ 机械臂 | `solve_ax_xb` | `R_A R_X = R_X R_B` 用 `vec(ABC)=(Cᵀ⊗A)vec(B)` 变成齐次线性方程 |
+
+五处只有推导清楚才不会写错的地方：
+
+- **8 点法必须归一化，且必须强制秩 2**。不归一化时设计矩阵列量级 1~10⁶，
+  实测在 2 px 噪声下旋转误差是归一化版的 4.6 倍、平移方向误差 18.7 倍。
+  秩 2 更不能省：噪声解的 `det F ≠ 0`，对应极线不共点，三角化会直接发散。
+- **`E` 只能定到 4 选 1**。`±E` 等价、`[t]×` 只定平移的方向线，所以有 2 旋转 × 2 符号。
+  唯一正确的判据是**三角化后点在两个相机前方**（cheirality）；重投影误差挑不出来——
+  错误解对平面场景的残差同样接近 0。
+- **DLT 的代数误差 ≠ 像素误差**。`‖PX‖` 的残差隐含按深度加权，远处点被放大。
+  实测 1 px 噪声下 DLT 旋转误差 0.31°，LM 精化后 0.04°。所以流程固定为
+  "线性给初值 → 非线性出精度"。
+- **立体矫正的右相机旋转是 `A·Rᵀ`，不是 `A`**。少了 `Rᵀ`，矫正后两相机之间仍剩一个
+  旋转，行坐标错开上百像素（本项目第一版实测 118 px）。正确写法下行坐标差 1.7e-13 px。
+- **`AX=XB` 的平移方程会秩亏**。`(R_A − I)` 的零空间恒为旋转轴，所有运动都绕同一轴时，
+  `t_X` 沿该轴的分量**完全不可观**。必须给 `lstsq` 一个 `rcond` 截断取最小范数解，
+  否则 `1e-16` 的奇异值被求逆放大成上万米。另外齐次方程对 `±vec(R_X)` 同时成立，
+  取到 `-R` 分支时直接投影会得到既不是 `R` 也不是 `-R` 的东西（误差正好 180°）。
+
+`projects/pose_estimate/demo.py` 的实测（合成数据，全项对真值）：
+
+| 实验 | 结果 |
+|---|---|
+| 8 点法（无噪声） | Sampson 距离 4e-14 px，`det F = 0` |
+| 位姿恢复（σ=0.5 px） | 旋转 0.17°，平移方向 0.13° |
+| RANSAC（40% 外点） | 内点精确率 98.6%、召回率 100%，旋转 0.17° |
+| 三角化（基线 0.3 m，σ=0.3 px） | 2 m 处 0.01 m；12 m 处 0.18 m（∝Z²） |
+| PnP（σ=1 px） | DLT 0.31° → LM 0.04° |
+| 手眼标定（无噪声 / 0.3°+2 mm 噪声） | 闭式解 0 / 0.25°、1.6 mm |
 
 ### 阈值 `vision.threshold`
 
@@ -340,6 +392,14 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - **SSIM 未做多尺度**：MS-SSIM 未实现。
 - **卡尔曼是线性模型**：只建模匀速运动，目标急转弯/加速时会外推失准。非线性场景
   需换 EKF/UKF；SORT 也未接外观特征（那是 DeepSORT 的范畴）。
+- **单目尺度不可观**：从 `E` 恢复的 `t` 只有方向（单位向量），平移的真实长度必须靠
+  已知基线或外部测距给出。三角化与 PnP 的尺度则依赖 `K` 的准确度。
+- **最小解算器仍是 8 点 / 6 点**：没实现 5 点法（Nistér）与 P3P/EPnP。外点率超过
+  60% 时，8 点法需要的采样轮数按 `(1−w)⁻⁸` 爆炸到上万轮，实测精度也会退化。
+- **没有做光束法平差（BA）**：三角化与位姿是分开估计的，多视图的联合优化（同时优化
+  所有位姿与结构）未实现；增量式 SfM 也就没做成。
+- **立体矫正不统一焦距**：只矫正朝向，两相机内参不同时还需 Bouguet 的 `alpha` 处理；
+  也未做视差图计算（SGBM 那一类），`disparity_to_depth` 只负责几何换算。
 - **项目指标的双重来源**：`ir_small_target` 有真实数据集结果（RESULTS.md）与合成数据
   结果（demo.py）两套，注意区分；`doc_scan` 与 `motion_detect` 的指标仍来自自建
   合成数据——真值可控、结论可复现，但不代表任意实拍场景的表现。
@@ -353,9 +413,12 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - [x] 实现 NCC 模板匹配（双路径 + 多尺度）
 - [x] Canny 双阈值接 Otsu 自动模式
 - [x] Harris / Shi-Tomasi 角点 + 亚像素精化 + 张正友标定
+- [x] 单目位姿估计（solvePnP）与手眼标定
+- [x] 对极几何（8 点法 + RANSAC）、本质矩阵分解、三角化、双目立体矫正
+- [ ] 加 5 点法（Nistér）与 P3P，把高外点率下的采样成本降下来
+- [ ] 光束法平差（BA）+ 增量式 SfM，把多视图位姿与结构联合优化
 - [ ] 用外观特征（ReID）扩展为 DeepSORT，进一步压 IDSW
 - [ ] 加入切向畸变 `p1,p2` 与 `k3`，支持鱼眼/广角镜头
-- [ ] 单目位姿估计（solvePnP）与手眼标定
 
 ## 参考
 
@@ -363,6 +426,8 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - Harris, C. & Stephens, M. (1988). *A Combined Corner and Edge Detector.*
 - Shi, J. & Tomasi, C. (1994). *Good Features to Track.*
 - Zhang, Z. (2000). *A Flexible New Technique for Camera Calibration.*
+- Hartley, R. & Zisserman, A. (2004). *Multiple View Geometry in Computer Vision.* (2nd ed.)
+- Tsai, R. & Lenz, R. (1989). *A New Technique for Fully Autonomous and Efficient 3D Robotics Hand/Eye Calibration.*
 - Wang, Z. et al. (2004). *Image Quality Assessment: From Error Visibility to Structural Similarity.*
 - Bewley, A. et al. (2016). *Simple Online and Realtime Tracking (SORT).*
 - Bodla, N. et al. (2017). *Soft-NMS — Improving Object Detection with One Line of Code.*

@@ -21,6 +21,7 @@
 * :mod:`~algobox.vision.morphology`  —— 腐蚀/膨胀/开闭、连通域标记、外接框
 * :mod:`~algobox.vision.edges`       —— Sobel 梯度、Canny（含 Otsu 自动阈值）、LoG
 * :mod:`~algobox.vision.corners`     —— Harris / Shi-Tomasi、X 角点校验、亚像素精化
+* :mod:`~algobox.vision.geometry`    —— 基础/本质矩阵、三角化、PnP、立体矫正、手眼标定
 * :mod:`~algobox.vision.hough`       —— Hough 直线 / 圆检测
 * :mod:`~algobox.vision.matching`    —— NCC 模板匹配、多尺度、峰值提取
 * :mod:`~algobox.vision.detection`   —— IoU、NMS、Soft-NMS、AP/mAP
@@ -56,6 +57,30 @@ from .filters import (
     gaussian_kernel,
     median_filter,
     unsharp_mask,
+)
+from .geometry import (
+    compose_pose,
+    decompose_essential,
+    disparity_to_depth,
+    essential_from_fundamental,
+    fundamental_8point,
+    invert_pose,
+    normalize_points,
+    pnp_dlt,
+    pnp_ransac,
+    pnp_refine,
+    project_to_so3,
+    ransac_fundamental,
+    recover_pose,
+    rectify_stereo,
+    reprojection_error,
+    rodrigues,
+    rot_to_rvec,
+    sampson_distance,
+    skew,
+    solve_ax_xb,
+    transform_points,
+    triangulate_dlt,
 )
 from .hough import draw_line_segments, hough_circles, hough_line_segments, hough_lines
 from .matching import find_peaks, match_template, match_template_multiscale, ncc_map
@@ -104,6 +129,29 @@ __all__ = [
     "corner_peaks",
     "filter_x_corners",
     "refine_subpixel",
+    # geometry
+    "skew",
+    "rodrigues",
+    "rot_to_rvec",
+    "project_to_so3",
+    "transform_points",
+    "invert_pose",
+    "compose_pose",
+    "normalize_points",
+    "fundamental_8point",
+    "sampson_distance",
+    "ransac_fundamental",
+    "essential_from_fundamental",
+    "decompose_essential",
+    "recover_pose",
+    "triangulate_dlt",
+    "reprojection_error",
+    "rectify_stereo",
+    "disparity_to_depth",
+    "pnp_dlt",
+    "pnp_refine",
+    "pnp_ransac",
+    "solve_ax_xb",
     # hough
     "hough_lines",
     "hough_line_segments",

@@ -285,36 +285,10 @@ def extrinsics_from_homography(h: np.ndarray, k: np.ndarray) -> tuple[np.ndarray
     return rot, t
 
 
-def rodrigues(rvec: np.ndarray) -> np.ndarray:
-    """旋转向量（轴 × 角）→ 旋转矩阵，Rodrigues 闭式公式。"""
-    r = np.asarray(rvec, dtype=np.float64).reshape(3)
-    theta = float(np.linalg.norm(r))
-    if theta < 1e-12:
-        return np.eye(3)
-    k = r / theta
-    kx = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]], dtype=np.float64)
-    return np.eye(3) + np.sin(theta) * kx + (1.0 - np.cos(theta)) * (kx @ kx)
-
-
-def rot_to_rvec(rot: np.ndarray) -> np.ndarray:
-    """旋转矩阵 → 旋转向量（``rodrigues`` 的逆）。"""
-    rot = np.asarray(rot, dtype=np.float64)
-    cos_t = np.clip((np.trace(rot) - 1.0) / 2.0, -1.0, 1.0)
-    theta = float(np.arccos(cos_t))
-    if theta < 1e-9:
-        return np.zeros(3)
-    if abs(theta - np.pi) < 1e-6:
-        # 接近 180° 时 sin(θ)→0，轴要从 (R + I)/2 的对角线取，否则除零
-        m = (rot + np.eye(3)) / 2.0
-        axis = np.sqrt(np.maximum(np.diag(m), 0.0))
-        idx = int(np.argmax(axis))
-        axis = m[:, idx] / max(axis[idx], 1e-12)
-        axis = axis / max(np.linalg.norm(axis), 1e-12)
-        return axis * theta
-    axis = np.array(
-        [rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]], dtype=np.float64
-    ) / (2.0 * np.sin(theta))
-    return axis * theta
+# 旋转表示（旋转向量 ↔ 旋转矩阵）与多视图几何共用同一份实现，
+# 避免"标定用一套公式、位姿估计用另一套"的分叉——这类重复实现
+# 往往在 180° 附近或零旋转处表现不一致，是很难查的 bug。
+from algobox.vision.geometry import rodrigues, rot_to_rvec  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
