@@ -63,9 +63,10 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（231 个用例）
+# 跑测试（233 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
+# CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
 
 # 跑完整视觉流水线演示
 python examples/demo.py
@@ -167,13 +168,15 @@ cv-toolbox/
 │   │   ├── kalman.py         8 维线性卡尔曼（常量速度模型）
 │   │   ├── sort_tracker.py   SORT：预测 + 两阶段匹配 + 马氏门控
 │   │   └── track_metrics.py  MOTA / IDSW / MT / ML / Frag
-│   └── camera_calib/       相机标定：张正友 + 畸变矫正
-│       ├── calib.py          DLT 单应 / 内参线性解 / LM 精修 / 去畸变
-│       └── synthetic.py      逆向光线追踪渲染棋盘格（提供真值）
+│   ├── camera_calib/       相机标定：张正友 + 畸变矫正
+│   │   ├── calib.py          DLT 单应 / 内参线性解 / LM 精修 / 去畸变
+│   │   └── synthetic.py      逆向光线追踪渲染棋盘格（提供真值）
 │   └── pose_estimate/      多视图几何：对极约束 + PnP + 立体测距 + 手眼标定
 │       ├── scene.py          带真值的合成场景（两视图 / 深度层 / AX=XB）
 │       └── demo.py           六节演示（每节都有真值指标与对照方法）
-├── tests/                # 231 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解断言）
+├── tests/                # 233 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解断言）
+├── scripts/
+│   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
 │   ├── demo.py             端到端流水线演示
 │   └── demo_measure.py     光照不均下的定位演示（阈值 / 模板匹配 / 圆检测）

@@ -43,9 +43,34 @@ IMAGE_SIZE = (480, 640)
 
 
 def _rotation_angle_deg(rot_a: np.ndarray, rot_b: np.ndarray) -> float:
-    """两个旋转矩阵之间的夹角（度）。"""
-    trace = float(np.clip((np.trace(np.asarray(rot_a).T @ np.asarray(rot_b)) - 1.0) / 2.0, -1.0, 1.0))
-    return float(np.degrees(np.arccos(trace)))
+    """两个旋转矩阵之间的夹角（度）。
+
+    用 ``atan2(sinθ, cosθ)`` 而不是 ``arccos``：夹角趋近 0 时 ``cosθ`` 算成
+    ``1 − ε``（ε ≈ 1e-16），``arccos`` 会把它开方放大成 ``√(2ε) ≈ 1.5e-8 rad
+    ≈ 8.6e-7°`` 的**假误差**——于是"完全相同"的两个矩阵会测出 1.2e-6° 而不是 0，
+    判定 ``< 1e-6`` 是否成立就取决于 BLAS 末位舍入，同一个提交在不同 runner 上
+    会时而通过时而失败（实测 ubuntu/py3.11 失败、windows/py3.12 通过）。
+    ``sinθ`` 取自反对称部分，量级只有 1e-16，``atan2`` 不会放大它。
+    """
+    rel = np.asarray(rot_a, dtype=np.float64).T @ np.asarray(rot_b, dtype=np.float64)
+    cos_t = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
+    skew_norm = float(np.linalg.norm(
+        [rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]]
+    ))
+    return float(np.degrees(np.arctan2(0.5 * skew_norm, cos_t)))
+
+
+def _direction_angle_deg(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
+    """两个方向向量的夹角（度），同样用 ``atan2`` 避免 0 附近的 ``arccos`` 放大。"""
+    a = np.asarray(vec_a, dtype=np.float64).reshape(3)
+    b = np.asarray(vec_b, dtype=np.float64).reshape(3)
+    norm_a = float(np.linalg.norm(a))
+    norm_b = float(np.linalg.norm(b))
+    if norm_a < 1e-12 or norm_b < 1e-12:
+        return 0.0
+    a = a / norm_a
+    b = b / norm_b
+    return float(np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b)), float(a @ b))))
 
 
 def _scene(n: int = 120, seed: int = 0) -> np.ndarray:
@@ -93,6 +118,29 @@ class TestRotationPrimitives(unittest.TestCase):
             rot = rodrigues(np.array(rvec))
             back = rodrigues(rot_to_rvec(rot))
             self.assertLess(float(np.abs(back - rot).max()), 1e-6, f"rvec={rvec}")
+
+    def test_angle_metric_stable_at_zero(self) -> None:
+        """回归测试：``arccos`` 度量在 0 附近会把 1 ULP 放大成 8.5e-7°。
+
+        ``cosθ = 1 − ε`` 时 ``arccos`` 给 ``√(2ε)``：ε 只要差 1 个 ULP，误差就从
+        0 跳到 8.5e-7°，2 个 ULP 是 1.207e-6°。这类"假误差"曾让同一份提交在
+        ubuntu/py3.11 失败、windows/py3.12 通过。``atan2`` 版下自比较必须是 0。
+        """
+        rot = rodrigues(np.array([0.05, -0.12, 0.03]))
+        self.assertLess(_rotation_angle_deg(rot, rot), 1e-9)
+        self.assertLess(_direction_angle_deg(np.array([0.3, -0.1, 0.9]),
+                                             np.array([0.3, -0.1, 0.9])), 1e-9)
+        # 逆变换后的位姿与自身比较：旋转部分应为单位阵，真误差必须是 0
+        inv_rot, _inv_t = invert_pose(rot, np.array([0.2, -0.3, 1.0]))
+        self.assertLess(_rotation_angle_deg(rot @ inv_rot, np.eye(3)), 1e-9)
+
+    def test_rot_to_rvec_identity_is_exactly_zero(self) -> None:
+        """单位矩阵不能解出 1.5e-8 rad 的假旋转（``arccos`` 版会）。"""
+        np.testing.assert_array_equal(rot_to_rvec(np.eye(3)), np.zeros(3))
+        # 极小旋转也要如实还原：1e-4 rad 相对误差 < 1e-6
+        tiny = np.array([1e-4, 0.0, 0.0])
+        back = rot_to_rvec(rodrigues(tiny))
+        self.assertLess(float(np.abs(back - tiny).max()), 1e-9)
 
     def test_project_to_so3_fixes_scale_and_reflection(self) -> None:
         rng = np.random.default_rng(2)
@@ -201,10 +249,7 @@ class TestRansacFundamental(unittest.TestCase):
         ess = essential_from_fundamental(fmat, K_TEST, K_TEST)
         rec_rot, rec_t, _idx, _m = recover_pose(ess, n1[~outlier], n2[~outlier], K_TEST, K_TEST)
         self.assertLess(_rotation_angle_deg(rec_rot, rot), 2.0)
-        self.assertLess(
-            float(np.degrees(np.arccos(np.clip(
-                rec_t.ravel() @ (tvec / np.linalg.norm(tvec)), -1.0, 1.0)))), 5.0
-        )
+        self.assertLess(_direction_angle_deg(rec_t, tvec), 5.0)
 
     def test_all_inliers_does_not_overflow(self) -> None:
         """回归测试：内点率 100% 时 ``1 − w⁸`` 下溢会让自适应迭代次数变成 inf。"""
@@ -249,13 +294,11 @@ class TestEssential(unittest.TestCase):
         _x, uv1, uv2, rot, tvec = _two_views(seed=11)
         ess = essential_from_fundamental(fundamental_8point(uv1, uv2), K_TEST, K_TEST)
         rec_rot, rec_t, _idx, mask = recover_pose(ess, uv1, uv2, K_TEST, K_TEST)
+        # 无噪声、且 F 已投影到秩 2 流形 → 4 组候选里必然能挑出精确真解
         self.assertLess(_rotation_angle_deg(rec_rot, rot), 1e-6)
         self.assertAlmostEqual(float(np.linalg.norm(rec_t)), 1.0, places=12)
         self.assertTrue(mask.all(), "真解下所有点的深度都应为正")
-        self.assertLess(
-            float(np.degrees(np.arccos(np.clip(
-                rec_t.ravel() @ (tvec / np.linalg.norm(tvec)), -1.0, 1.0)))), 1e-6
-        )
+        self.assertLess(_direction_angle_deg(rec_t, tvec), 1e-6)
 
 
 # --------------------------------------------------------------------------- #
@@ -288,7 +331,8 @@ class TestPnP(unittest.TestCase):
     def test_dlt_exact_without_noise(self) -> None:
         x, _uv1, uv2, rot, tvec = _two_views(seed=14)
         rec_rot, rec_t = pnp_dlt(x, uv2, K_TEST)
-        # 1e-5 rad ≈ 0.0006°，DLT + SO(3) 投影的浮点极限（替代方法做不到更小）
+        # 1e-5° ≈ 1.7e-7 rad：DLT + SO(3) 投影的浮点极限（换 arccos 度量时
+        # 这条会被 √ε 放大成 1.2e-6°，于是"是否通过"取决于末位舍入）
         self.assertLess(_rotation_angle_deg(rec_rot, rot), 1e-5)
         self.assertLess(float(np.abs(rec_t - tvec).max()), 1e-9)
         # 解必须是真旋转

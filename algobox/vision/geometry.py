@@ -91,10 +91,21 @@ def rodrigues(rvec: np.ndarray) -> np.ndarray:
 
 
 def rot_to_rvec(rot: np.ndarray) -> np.ndarray:
-    """旋转矩阵 → 旋转向量（``rodrigues`` 的逆），对 180° 附近单独处理。"""
+    """旋转矩阵 → 旋转向量（``rodrigues`` 的逆），对 180° 附近单独处理。
+
+    角度用 ``atan2(sinθ, cosθ)`` 而不是 ``arccos(cosθ)``：单位矩阵的
+    ``cosθ`` 会算成 ``1 − ε``（ε 是 1e-16 量级的舍入），``arccos`` 把它开方
+    放大成 ``√(2ε) ≈ 1.5e-8 rad`` 的**假旋转**；``sinθ`` 取自反对称部分
+    ``(R − Rᵀ)/2``，同一情形下只有 1e-16 量级，``atan2`` 因此不会放大。
+    实测：单位矩阵输入时 ``arccos`` 版返回 1.5e-8 rad，``atan2`` 版返回 0。
+    """
     rot = np.asarray(rot, dtype=np.float64)
     cos_t = np.clip((np.trace(rot) - 1.0) / 2.0, -1.0, 1.0)
-    theta = float(np.arccos(cos_t))
+    # sinθ 从反对称部分取（三个分量拼出 2·sinθ·axis，取模即为 2|sinθ|）
+    skew_norm = float(np.linalg.norm(
+        [rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]]
+    ))
+    theta = float(np.arctan2(0.5 * skew_norm, cos_t))
     if theta < 1e-9:
         return np.zeros(3)
     if abs(theta - np.pi) < 1e-6:
@@ -107,7 +118,7 @@ def rot_to_rvec(rot: np.ndarray) -> np.ndarray:
     axis = np.array(
         [rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]],
         dtype=np.float64,
-    ) / (2.0 * np.sin(theta))
+    ) / skew_norm      # 等于 vector / (2 sinθ)，但不必再算一次 sin(θ)
     return axis * theta
 
 

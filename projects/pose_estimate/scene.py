@@ -23,6 +23,7 @@ __all__ = [
     "add_outliers",
     "pose_error",
     "rotation_angle_deg",
+    "direction_angle_deg",
     "make_handeye_problem",
     "make_depth_layers",
 ]
@@ -139,9 +140,29 @@ def add_outliers(
 
 
 def rotation_angle_deg(rot_a: np.ndarray, rot_b: np.ndarray) -> float:
-    """两个旋转之间的夹角（度），用 ``tr(Rᵀ_a R_b)`` 反余弦。"""
-    trace = float(np.clip((np.trace(np.asarray(rot_a).T @ np.asarray(rot_b)) - 1.0) / 2.0, -1.0, 1.0))
-    return float(np.degrees(np.arccos(trace)))
+    """两个旋转之间的夹角（度）。
+
+    用 ``atan2`` 而不是 ``arccos``：夹角趋近 0 时 ``cosθ`` 会算成 ``1 − ε``，
+    ``arccos`` 把它开方放大成 ``√(2ε) ≈ 1.5e-8 rad ≈ 8.6e-7°`` 的假误差，
+    于是"误差为 0"的结果会被报成 1.2e-6°，演示表格里就会出现不存在的残差。
+    """
+    rel = np.asarray(rot_a, dtype=np.float64).T @ np.asarray(rot_b, dtype=np.float64)
+    cos_t = float(np.clip((np.trace(rel) - 1.0) / 2.0, -1.0, 1.0))
+    skew_norm = float(np.linalg.norm(
+        [rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]]
+    ))
+    return float(np.degrees(np.arctan2(0.5 * skew_norm, cos_t)))
+
+
+def direction_angle_deg(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
+    """两个方向向量的夹角（度），同样用 ``atan2`` 规避 0 附近的 ``arccos`` 放大。"""
+    a = np.asarray(vec_a, dtype=np.float64).reshape(3)
+    b = np.asarray(vec_b, dtype=np.float64).reshape(3)
+    norm_a, norm_b = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if norm_a < 1e-12 or norm_b < 1e-12:
+        return 0.0
+    a, b = a / norm_a, b / norm_b
+    return float(np.degrees(np.arctan2(float(np.linalg.norm(np.cross(a, b))), float(a @ b))))
 
 
 def pose_error(
@@ -156,10 +177,7 @@ def pose_error(
     t = np.asarray(tvec, dtype=np.float64).reshape(3)
     tg = np.asarray(t_gt, dtype=np.float64).reshape(3)
     nt, ntg = np.linalg.norm(t), np.linalg.norm(tg)
-    if nt < 1e-12 or ntg < 1e-12:
-        dir_deg = 0.0
-    else:
-        dir_deg = float(np.degrees(np.arccos(np.clip(t @ tg / (nt * ntg), -1.0, 1.0))))
+    dir_deg = 0.0 if (nt < 1e-12 or ntg < 1e-12) else direction_angle_deg(t, tg)
     return {
         "rotation_deg": rotation_angle_deg(rot, rot_gt),
         "translation_dir_deg": dir_deg,

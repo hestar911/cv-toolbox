@@ -11,6 +11,7 @@ from __future__ import annotations
 from .scene import (
     add_outliers,
     camera_matrix,
+    direction_angle_deg,
     make_depth_layers,
     make_handeye_problem,
     make_two_view,
@@ -30,6 +31,7 @@ __all__ = [
     "add_outliers",
     "pose_error",
     "rotation_angle_deg",
+    "direction_angle_deg",
     "make_handeye_problem",
     "make_depth_layers",
 ]
