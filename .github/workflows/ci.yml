@@ -66,3 +66,4 @@ jobs:
           python projects/motion_detect/demo_deepsort.py
           python projects/camera_calib/demo.py
           python projects/pose_estimate/demo.py
+          python projects/minimal_solver/demo.py

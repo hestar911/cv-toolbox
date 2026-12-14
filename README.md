@@ -44,6 +44,8 @@
 | 边缘检测 | `vision.edges` | Sobel 梯度、Canny（**可接 Otsu 自动阈值**）、LoG |
 | **角点检测** | `vision.corners` | Harris / Shi-Tomasi、X 角点四象限校验、**亚像素精化（梯度正交）** |
 | **相机标定** | `projects/camera_calib` | 归一化 DLT 单应、张正友内参、LM 重投影优化、去畸变 |
+| **多视图几何** | `vision.geometry` | 归一化 8 点法、本质矩阵分解、三角化、PnP（DLT/LM/RANSAC）、立体矫正、AX=XB |
+| **最小配置求解器** | `vision.minimal_solvers` | **5 点法本质矩阵**（10 阶 action matrix）、**P3P**（Grunert 四次多项式） |
 | **Hough 变换** | `vision.hough` | 直线投票、**圆检测（含梯度约束）**、峰值提取、线段还原 |
 | **模板匹配** | `vision.matching` | NCC 响应图（FFT / 直接卷积双路径）、多尺度、峰值抑制 |
 | 目标检测后处理 | `vision.detection` | IoU 矩阵、NMS、Soft-NMS |
@@ -114,9 +116,9 @@ Pd–Fa 曲线（5 个工作点 × 3 个数据集），而不是挑一个"最优
 python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted --baseline
 ```
 
-## 六个完整项目 `projects/`
+## 七个完整项目 `projects/`
 
-算法算子之外，仓库里还有六个**端到端小项目**，把算子串成能解决实际问题的流水线，
+算法算子之外，仓库里还有七个**端到端小项目**，把算子串成能解决实际问题的流水线，
 并用带真值的合成数据 / 公开数据集给出可验证指标。详见 [`projects/README.md`](projects/README.md)。
 
 | 项目 | 解决的问题 | 客观指标 | 对照方法 |
@@ -128,6 +130,7 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | [`motion_detect/demo_deepsort`](projects/motion_detect/demo_deepsort.py) | 目标在遮挡期间**减速**，位置线索完全失效 | 遮挡 24 帧后 **IDSW 1→0**（IoU 与 SORT 各断 1 次） | 纯 IoU 关联、SORT（无外观特征） |
 | [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px） |
 | [`pose_estimate`](projects/pose_estimate/) | 两视图相对位姿、已知三维点的绝对位姿、相机与机械臂的外参 | 位姿旋转误差 **0.03°**（0.5 px 噪声）、三角化 PSNR 级精度、双目矫正行坐标差 **1.7e-13 px**、手眼 **0.25°/1.6 mm** | 未归一化 8 点法（2 px 噪声下旋转差 4.6 倍）、纯 DLT（噪声下差一个量级）、无 RANSAC（30% 外点直接崩） |
+| [`minimal_solver`](projects/minimal_solver/) | 误匹配多到线性方法抽不到全内点样本时，怎么把 RANSAC 采样点数从 8/6 压到 5/3 | 5 点法 E 误差 **2.6e-14**、P3P 旋转误差 **6.8e-08°**；**外点 70% 时 8 点法崩（113°）、5 点法仍 0.19°；外点 70% 时 6 点 DLT 崩（162°）、P3P 仍 0.000°** | 8 点法 / 6 点 DLT（采样成本 w⁸ / w⁶） |
 
 ```bash
 python projects/ir_small_target/demo.py    # 顶帽 + CFAR 阈值
@@ -137,6 +140,7 @@ python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹
 python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 去畸变
 python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
+python projects/minimal_solver/demo.py     # 5 点法 / P3P + 采样成本对照
 ```
 
 ## 目录结构
@@ -151,6 +155,7 @@ cv-toolbox/
 │   │   ├── edges.py        Sobel / Canny（含 Otsu 自动阈值）/ LoG
 │   │   ├── corners.py      Harris / Shi-Tomasi + X 角点校验 + 亚像素精化
 │   │   ├── geometry.py     基础/本质矩阵、三角化、PnP、立体矫正、手眼标定
+│   │   ├── minimal_solvers.py 5 点法本质矩阵、P3P（最小配置求解器）
 │   │   ├── hough.py        Hough 直线 + 圆检测
 │   │   ├── matching.py     NCC 模板匹配（FFT/直接双路径）+ 多尺度
 │   │   ├── detection.py    IoU / NMS / AP / mAP
@@ -161,7 +166,7 @@ cv-toolbox/
 │   ├── search/           # 二分及变体
 │   ├── graphs/           # Dijkstra、拓扑排序
 │   └── dp/               # 动态规划题解
-├── projects/             # ★ 六个端到端项目（详见 projects/README.md）
+├── projects/             # ★ 七个端到端项目（详见 projects/README.md）
 │   ├── ir_small_target/    红外小目标检测：顶帽 + CFAR 阈值
 │   │   ├── dataset_eval.py   真实数据集评测（NUAA / IRSTD-1k / NUDT）
 │   │   └── results/          实测结果与 Pd–Fa 曲线
@@ -173,10 +178,12 @@ cv-toolbox/
 │   ├── camera_calib/       相机标定：张正友 + 畸变矫正
 │   │   ├── calib.py          DLT 单应 / 内参线性解 / LM 精修 / 去畸变
 │   │   └── synthetic.py      逆向光线追踪渲染棋盘格（提供真值）
-│   └── pose_estimate/      多视图几何：对极约束 + PnP + 立体测距 + 手眼标定
-│       ├── scene.py          带真值的合成场景（两视图 / 深度层 / AX=XB）
-│       └── demo.py           六节演示（每节都有真值指标与对照方法）
-├── tests/                # 255 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解断言）
+│   ├── pose_estimate/      多视图几何：对极约束 + PnP + 立体测距 + 手眼标定
+│   │   ├── scene.py          带真值的合成场景（两视图 / 深度层 / AX=XB）
+│   │   └── demo.py           六节演示（每节都有真值指标与对照方法）
+│   └── minimal_solver/     最小配置求解器：5 点法 + P3P
+│       └── demo.py           五节演示（采样成本 / 四解歧义 / 外点率扫描）
+├── tests/                # 284 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解断言）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -304,6 +311,60 @@ Canny 四步齐全：高斯平滑 → Sobel 梯度 → 沿梯度方向的非极�
 | PnP（σ=1 px） | DLT 0.31° → LM 0.04° |
 | 手眼标定（无噪声 / 0.3°+2 mm 噪声） | 闭式解 0 / 0.25°、1.6 mm |
 
+### 最小配置求解器 `vision.minimal_solvers`
+
+上一节的 8 点法、6 点 DLT 都是**线性**的：把非线性约束扔掉，解完再投影回去。
+这在数据干净时很划算，但 RANSAC 的迭代次数是 `N = log(1−p) / log(1−wᵏ)`，
+`k` 是采样点数。外点一多，`wᵏ` 就掉到地板上：
+
+| 内点率 w | 8 点法 | 6 点 DLT | 5 点法 | 3 点 P3P |
+|---:|---:|---:|---:|---:|
+| 0.9 | 13 | 10 | 8 | 6 |
+| 0.7 | 117 | 56 | 38 | 17 |
+| 0.5 | 1,765 | 439 | 218 | 52 |
+| 0.3 | 105,282 | 9,473 | 2,840 | 253 |
+| 0.2 | 2,698,339 | 107,931 | 21,584 | 861 |
+
+（99.9% 置信度所需的采样次数。`k` 每减 1，成本乘一个 `1/w`。）
+
+最小配置点数由**自由度**决定：`E` 去掉尺度是 5 自由度 → 5 点刚好；位姿 6 自由度、
+每点 2 个约束 → 3 点刚好。恰好在最小配置上求解就绕不开多项式方程组：
+
+| 方法 | 函数 | 数学核心 |
+|---|---|---|
+| 5 点法 | `essential_5point` / `ransac_essential_5point` | 5 个点给 4 维零空间 `E = xE₁+yE₂+zE₃+E₄`；`det(E)=0` 与 `2EEᵀE−tr(EEᵀ)E=0` 共 10 个三次方程；20 个单项式、10 阶 action matrix 的特征值就是 `(x,y,z)` |
+| P3P | `p3p` / `bearings_from_pixels` | 三个深度 `s₁,s₂,s₃`，令 `u=s₂/s₁, v=s₃/s₁`，消元得 `u=N(v)/D(v)`，乘 `D²` 得 `v` 的**四次多项式**，最多 4 个实根 |
+
+三处只有推导清楚才不会写错的地方：
+
+- **5 点法不能做 Hartley 归一化**。8 点法能做是因为 `F` 没有任何流形约束，
+  `T₂ᵀFT₁` 仍是合法的基础矩阵；但 `E` 必须满足"两个相等奇异值 + 一个零"，而
+  Hartley 的 `T` 是带平移的**非相似变换**，`T₂⁻ᵀET₁⁻¹` 一般不在 `E` 的流形上——
+  归一化之后真值已经不在方程组的解集里，怎么解都解不对。本仓库第一版照 8 点法的
+  习惯加了归一化，结果 60 组随机配置里解出的 `E` 与真值差 0.7（范数意义下 70%）。
+- **三点 Kabsch 恒为秩 2，不能靠 `det` 判反射**。三个点必定共面，`H=Σpqᵀ` 的第三个
+  奇异值是 0，而零奇异值对应的那对奇异向量 LAPACK 给什么符号是任意的——`det(VUᵀ)`
+  在 ±1 之间随机跳。把它当"反射解"扔掉会误杀真值（本仓库第一版 80 组里 30 组返回空），
+  翻一下第三列则旋转错 180°。改成用三角形两条边直接构造正交基，`det` 恒为 `+1`。
+- **`np.roots` 之前的多项式加法不能用 `+`**。`N²` 是四次而 `−2NDcosγ` 是三次，
+  numpy 的多项式数组按系数排列，直接相加会广播报形状不匹配（`(5,)` vs `(4,)`），
+  必须走 `polyadd` 零填充。
+
+`projects/minimal_solver/demo.py` 的实测（合成数据，全项对真值）：
+
+| 实验 | 结果 |
+|---|---|
+| 5 点法（5 组点、无噪声） | 6 个候选，`‖E−E_gt‖` 最小 **2.6e-14**；全部满足 `detE=0` 与 trace 约束 |
+| 5 点法 vs 8 点法单次耗时 | 1.34 ms vs 0.24 ms（**5.6×**） |
+| P3P（3 点、无噪声） | 旋转误差 **6.8e-08°**、平移 7.1e-09（80 组配置全部有解） |
+| P3P 四解歧义 | 3 点给 4 组位姿，第 4 点重投影 4e-11 px vs 30/79/94 px |
+| PnP RANSAC 外点 70% | 6 点 DLT **旋转误差 162°、内点 0**（3000 次采样仍失败）；P3P **0.000°、内点 60** |
+| 两视图外点 70% | 8 点法 **113°**；5 点法 **0.19°/1.91°** |
+
+结论不只是"最小配置更准"——**精度上两者在内点重拟合后几乎一样**。它买的是低内点率
+下的**可行性**，代价是单次求解贵 5~6 倍、且解不唯一必须配 RANSAC。外点率低于 40% 时
+线性方法反而更快，工程上要先估内点率再决定用哪个。
+
 ### 阈值 `vision.threshold`
 
 三种方法对应三种光照条件：
@@ -401,8 +462,12 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
   且没有做外观/位置的 λ 加权混合代价。
 - **单目尺度不可观**：从 `E` 恢复的 `t` 只有方向（单位向量），平移的真实长度必须靠
   已知基线或外部测距给出。三角化与 PnP 的尺度则依赖 `K` 的准确度。
-- **最小解算器仍是 8 点 / 6 点**：没实现 5 点法（Nistér）与 P3P/EPnP。外点率超过
-  60% 时，8 点法需要的采样轮数按 `(1−w)⁻⁸` 爆炸到上万轮，实测精度也会退化。
+- **最小配置求解器只有 5 点法与 P3P**：没有 EPnP（4 点、O(n) 的 PnP）与
+  generalized camera 的 6 点法（多相机/全景）。P3P 的四解消歧只靠"第 4 点重投影"
+  与 RANSAC 打分，没有实现 Banno 那种基于先验的解析消歧。
+- **5 点法陡峭于数值条件**：零空间 4 维基对输入量级敏感，`K` 空白或焦距差异极大
+  （>10×）时 10 阶 action matrix 的特征值会成对变复数，候选数骤降。工程上应先
+  把点转到归一化相机坐标，本模块就是这么做的，但没有做进一步的"尺度平衡"。
 - **没有做光束法平差（BA）**：三角化与位姿是分开估计的，多视图的联合优化（同时优化
   所有位姿与结构）未实现；增量式 SfM 也就没做成。
 - **立体矫正不统一焦距**：只矫正朝向，两相机内参不同时还需 Bouguet 的 `alpha` 处理；
@@ -422,7 +487,8 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - [x] Harris / Shi-Tomasi 角点 + 亚像素精化 + 张正友标定
 - [x] 单目位姿估计（solvePnP）与手眼标定
 - [x] 对极几何（8 点法 + RANSAC）、本质矩阵分解、三角化、双目立体矫正
-- [ ] 加 5 点法（Nistér）与 P3P，把高外点率下的采样成本降下来
+- [x] 加 5 点法（Nistér）与 P3P，把高外点率下的采样成本降下来
+- [ ] 加 EPnP（4 点、O(n) 的 PnP），并给 P3P 做解析消歧
 - [ ] 光束法平差（BA）+ 增量式 SfM，把多视图位姿与结构联合优化
 - [x] 用外观特征扩展为 DeepSORT（手工 HSV 直方图 + 级联匹配），压 IDSW
 - [ ] 把手工外观特征换成 CNN ReID（128 维），并做外观/位置的 λ 加权的混合代价
@@ -440,6 +506,10 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - Bewley, A. et al. (2016). *Simple Online and Realtime Tracking (SORT).*
 - Wojke, N. et al. (2017). *Simple Online and Realtime Tracking with a Deep Association Metric (DeepSORT).*
 - Bodla, N. et al. (2017). *Soft-NMS — Improving Object Detection with One Line of Code.*
+- Nistér, D. (2004). *An Efficient Solution to the Five-Point Relative Pose Problem.* TPAMI 26(6).
+- Grunert, J. A. (1841). *Das Pothenotische Problem in erweiterter Gestalt.*
+- Haralick, R. M. et al. (1994). *Review and Analysis of Solutions of the Three Point Perspective Pose Estimation Problem.* IJCV 13(3).
+- Banno, A. (2021). *A P3P Problem Solver for Pose Estimation with Ambiguity.*
 
 ## 许可
 

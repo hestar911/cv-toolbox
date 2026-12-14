@@ -1,6 +1,6 @@
 # 示例项目
 
-六个**完整可运行**的小项目，共用 `algobox` 的底层算子，全部纯 NumPy。其中红外项目
+七个**完整可运行**的小项目，共用 `algobox` 的底层算子，全部纯 NumPy。其中红外项目
 已在**公开数据集**上完成评测；其余项目的输入由代码合成，但同样带真值、带指标断言，
 不是“跑通就行”。
 
@@ -13,6 +13,7 @@
 | [`motion_detect/demo_deepsort`](motion_detect/demo_deepsort.py) | 目标遮挡期间**减速**，位置线索（旧框与卡尔曼）同时失效 | HSV(H,S) 直方图、Bhattacharyya 距离、多帧特征库、逐级（级联）匹配 | 遮挡 24 帧后 **IDSW 1→0**（IoU 与 SORT 均为 1） |
 | [`camera_calib`](camera_calib/) | 内参与镜头畸变未知，像素坐标不能当物理量用 | Shi-Tomasi 角点、X 角点极性校验、亚像素精化、归一化 DLT、张正友内参、LM 重投影优化、逆向映射去畸变 | 角点 0.15 px；内参 fx 0.08% / fy 0.06%；RMS 0.165 px；去畸变 PSNR 21.5→33.4 dB |
 | [`pose_estimate`](pose_estimate/) | 两视图相对位姿、相机绝对位姿、相机与机械臂的外参 | 归一化 8 点法 F、Sampson 距离、自适应 RANSAC、E 流形投影与 4 组分解 + cheirality、DLT 三角化、6 点 DLT PnP + LM、立体矫正、AX=XB 闭式解 | 单目位姿 0.17°/0.13°（0.5 px 噪声）；PnP 0.31°→0.04°（LM）；双目行坐标差 1.7e-13 px；手眼 0.25°/1.6 mm |
+| [`minimal_solver`](minimal_solver/) | 误匹配多到线性方法抽不到全内点样本时，怎么把 RANSAC 采样点数压下来 | 5 点法（4 维零空间 + 10 个三次约束 + 10 阶 action matrix 特征值）、P3P（Grunert 四次多项式 + 三角形基构造）、采样成本解析对照 | 5 点法 `‖E−E_gt‖` **2.6e-14**；P3P 旋转 **6.8e-08°**；**外点 70%：8 点法 113°、5 点法 0.19°；6 点 DLT 162°、P3P 0.000°** |
 
 ## 运行方式
 
@@ -25,6 +26,7 @@ python projects/motion_detect/demo_sort.py
 python projects/motion_detect/demo_deepsort.py
 python projects/camera_calib/demo.py
 python projects/pose_estimate/demo.py
+python projects/minimal_solver/demo.py
 
 # 真实数据集评测（需要本地有数据集，路径用 --data-root 指定）
 python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted --baseline
@@ -127,3 +129,4 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | 外观跟踪（DeepSORT） | 需喂图像并裁剪目标；灰色/无彩色目标（S≈0）没有外观证据，只能退回 IoU；手工 HSV 特征不含纹理与语义，同色多人/换装会失效；手工实现未做外观与位置的 λ 加权；`max_age` 必须大于最长遮挡，否则外观再准也没有轨迹可续 |
 | 相机标定 | 只建模径向畸变 `k1,k2`（无切向 `p1,p2`、无 `k3`），广角/鱼眼不适用；`k2` 与 `k1` 强相关，8 视角下几乎不可分离；网格标号假设靶标正立拍摄；标定靶标是平面，卷帘快门与镜头-传感器不平行无法标定 |
 | 位姿估计 | 单目尺度不可观，从 `E` 恢复的平移只有方向；最小解算器仍是 8 点/6 点，外点率 >60% 时采样成本按 `(1−w)⁻⁸` 爆炸；未做光束法平差（BA），结构与位姿是分开估计的；立体矫正只统一朝向、不统一焦距，也未算视差图；手眼标定要求至少两个不平行的旋转轴 |
+| 最小配置求解器 | 5 点法只处理标定相机（需要 `K`），未标定相机得退回 7 点法；P3P 的四解靠第 4 点重投影 + RANSAC 打分消歧，没有 Banno 那种解析消歧；单次求解比线性法贵 5~6 倍，外点率 <40% 时反而不划算；没有 EPnP（4 点、O(n)）与 generalized camera 的 6 点法 |
