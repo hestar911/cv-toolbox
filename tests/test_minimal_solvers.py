@@ -384,7 +384,7 @@ class TestPnpRansacSolverSwitch(unittest.TestCase):
     def test_unknown_solver_raise(self) -> None:
         pts, uv, _r, _t = self._data()
         with self.assertRaises(ValueError):
-            pnp_ransac(pts, uv, K_TEST, solver="epnp")
+            pnp_ransac(pts, uv, K_TEST, solver="homography")
 
     def test_too_few_points_raise(self) -> None:
         with self.assertRaises(ValueError):

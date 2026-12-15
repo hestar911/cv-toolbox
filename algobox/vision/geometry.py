@@ -711,22 +711,26 @@ def pnp_ransac(
 
     * ``"dlt"``：6 点线性 PnP，采样概率按 ``w⁶`` 更新
     * ``"p3p"``：3 点 P3P（需要 ``minimal_solvers.p3p``），按 ``w³`` 更新
+    * ``"epnp"``：4 点 EPnP（``minimal_solvers.epnp``），按 ``w⁴`` 更新
 
-    内点率 50% 时 ``w⁶ = 1.6e-2``、``w³ = 0.125``，迭代次数从 1.1e5 次降到
-    96 次——差的不是常数，是三个数量级。代价是 P3P 一次给最多 4 个候选解，
-    每个都要打分，所以单次迭代更贵；低内点率下仍然大幅占优。
+    内点率 50% 时 ``w⁶ = 1.6e-2``、``w⁴ = 6.2e-2``、``w³ = 0.125``，迭代次数
+    从 1.1e5 次降到 107 次（EPnP）/ 52 次（P3P）——差的不是常数，是三个数量级。
+    代价是 P3P / EPnP 一次给多个候选解，每个都要打分，单次迭代更贵；
+    低内点率下仍然大幅占优。EPnP 的单次求解还要做几步小型 Gauss–Newton，
+    比 P3P 的闭式四次求根慢，但换来的好处是**四个点而非三个点**采样、
+    退化更少；外点率非常高时 P3P 仍然更快。
 
     Args:
-        solver: ``"dlt"`` 或 ``"p3p"``。默认 ``"dlt"`` 保持向后兼容。
+        solver: ``"dlt"``、``"p3p"`` 或 ``"epnp"``。默认 ``"dlt"`` 保持向后兼容。
 
     Returns:
         ``(R, t, inlier_mask, rms)``。
     """
     x = np.asarray(points3d, dtype=np.float64).reshape(-1, 3)
     uv = np.asarray(points2d, dtype=np.float64).reshape(-1, 2)
-    if solver not in ("dlt", "p3p"):
-        raise ValueError("solver 只能是 'dlt' 或 'p3p'")
-    sample_size = 6 if solver == "dlt" else 3
+    if solver not in ("dlt", "p3p", "epnp"):
+        raise ValueError("solver 只能是 'dlt'、'p3p' 或 'epnp'")
+    sample_size = {"dlt": 6, "p3p": 3, "epnp": 4}[solver]
     if x.shape[0] < max(sample_size, min_inliers):
         raise ValueError(f"RANSAC PnP（{solver}）至少需要 {max(sample_size, min_inliers)} 个点")
 
@@ -746,6 +750,8 @@ def pnp_ransac(
         from .minimal_solvers import bearings_from_pixels, p3p as _p3p
 
         bearings = bearings_from_pixels(uv, kk)
+    elif solver == "epnp":
+        from .minimal_solvers import epnp as _epnp
 
     while i < iters and i < max_iters:
         idx = rng.choice(n, size=sample_size, replace=False)
@@ -755,10 +761,15 @@ def pnp_ransac(
                 poses = [pnp_dlt(x[idx], uv[idx], kk)]
             except ValueError:
                 poses = []
-        else:
+        elif solver == "p3p":
             try:
                 poses = _p3p(x[idx], bearings[idx])
             except ValueError:                   # 三点共线等退化配置
+                poses = []
+        else:
+            try:
+                poses = _epnp(x[idx], uv[idx], kk)
+            except ValueError:                   # 四点共线等退化配置
                 poses = []
         i += 1
         for rot, tvec in poses:

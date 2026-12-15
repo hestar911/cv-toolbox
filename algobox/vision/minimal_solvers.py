@@ -1,4 +1,4 @@
-"""最小配置求解器：5 点法本质矩阵、P3P 透视位姿（纯 NumPy）。
+"""最小配置求解器：5 点法本质矩阵、P3P 透视位姿、EPnP（纯 NumPy）。
 
 为什么需要这一层
 ----------------
@@ -11,24 +11,27 @@
    采样点数。8 点法 ``k=8``、6 点 DLT ``k=6``，内点率 ``w`` 一低，``wᵏ``
    就掉到地板上：
 
-   ======  ==========  ==========  ==========  ==========
-   内点率   8 点法      6 点 DLT    5 点法      3 点 P3P
-   ======  ==========  ==========  ==========  ==========
-   0.80    13 次       28 次        48 次       88 次
-   0.50    1470 次     1.1e5 次     2.4e4 次    2.3e4 次
-   0.30    —           9.2e8 次     1.2e5 次    1.0e4 次
-   0.20    —           —           —           5.9e5 次
-   ======  ==========  ==========  ==========  ==========
+   ======  ==========  ==========  ==========  ==========  ==========
+   内点率   8 点法      6 点 DLT    5 点法      4 点 EPnP   3 点 P3P
+   ======  ==========  ==========  ==========  ==========  ==========
+   0.90    13 次       10 次        8 次        7 次        6 次
+   0.70    117 次      56 次        38 次       26 次       17 次
+   0.50    1765 次     439 次       218 次      107 次      52 次
+   0.30    10.5 万次   9473 次      2840 次     850 次      253 次
+   0.20    270 万次    10.8 万次    2.2 万次    4314 次     861 次
+   ======  ==========  ==========  ==========  ==========  ==========
 
-   也就是说：内点率 30% 时 6 点 DLT 需要**十亿次**采样才能保证 99.9% 至少
-   抽到一组全内点，5 点法降到 12 万次，P3P 再降一个量级。这不是"优化"，
-   而是"从跑不动变成跑得动"。
+   也就是说：内点率 30% 时 8 点法要约 10 万次采样才能保证 99.9% 至少抽到
+   一组全内点，6 点 DLT 约 9.5 千次，5 点法 2.8 千次，P3P 只要 253 次。
+   这不是"优化"，而是"从跑不动变成跑得动"。
 
 最小配置点数的下限由**自由度**决定：本质矩阵去掉尺度后 5 自由度，所以 5 点
 刚好；位姿 6 自由度，每个点给 2 个约束，所以 3 点刚好。恰好在最小配置上求解
-就得面对**多项式方程组**，不能再靠线性化绕过去——这就是本模块的全部内容。
+就得面对**多项式方程组**，不能再靠线性化绕过去——这是前两个求解器的内容。
+第三个求解器 EPnP 走的是另一条路：它 4 点起、复杂度 O(n)，用 4 个虚拟控制点
+把全部对应点压进一个 12 列的线性系统，主要价值是内点够多时用全点平均噪声。
 
-两个求解器的数学
+三个求解器的数学
 ----------------
 **5 点法（Nistér）**：5 个点给出 ``x₂ᵀ E x₁ = 0`` 的 5 个齐次方程，解空间是
 9 维线性空间里的 **4 维**零空间：
@@ -62,8 +65,17 @@ x 的 10 个根**，特征向量给出 ``(y, z)``，回代得到 10 个候选 ``
 令 ``u = s₂/s₁``、``v = s₃/s₁``，三式消去 ``s₁`` 后剩两个方程。用第一式把
 ``u²`` 表示出来代进第三式，得到 ``u`` 关于 ``v`` 的**有理式** ``u = N(v)/D(v)``；
 再乘 ``D²`` 消分母，得到一个关于 ``v`` 的**四次多项式**，最多 4 个实根。
-每个根回代出 ``(s₁, s₂, s₃)``，得到相机系三点，再用 Kabsch 对齐世界三点，
-行列式为负（反射）的解剔除——那不可能是刚体变换。
+每个根回代出 ``(s₁, s₂, s₃)``，得到相机系三点；再用三角形两条边构造正交基
+做三点刚体对齐（不能用 Kabsch，三点共面时第三个奇异向量符号随机）。
+
+**EPnP（Lepetit 2009）**：取点云质心与散布矩阵三个主轴，构造 4 个虚拟控制点
+``c₁..c₄``（世界坐标与两两距离事先已知），每个点的重心坐标 ``α_i`` 与位姿无关。
+4 个控制点在相机系的坐标是 12 个未知量，每个对应点提供 2 个线性投影方程，
+组成 ``2n×12`` 的齐次系统 ``M c = 0``；取最小 4 个右奇异向量 ``v^(1..4)`` 作
+零空间基底，写 ``c = β₁v^(1)+…+β₄v^(4)``。控制点的 6 对距离给出 6 个关于 β
+的二次方程，先用 10 个二次单项式 ``β_iβ_j`` 线性化求几组近似初值，再用
+4 维阻尼 Gauss–Newton 批量精化；最后对 ``±β`` 各做一次四点 Kabsch 对齐
+（强制 ``det=+1``，反射侧会被对齐残差过滤），按全体点重投影 RMS 排序返回。
 
 各函数的分工
 ------------
@@ -72,6 +84,7 @@ x 的 10 个根**，特征向量给出 ``(y, z)``，回代得到 10 个候选 ``
 5 点法                      ``normalize_observations`` ``essential_5point``
                             ``ransac_essential_5point``
 P3P                         ``p3p`` ``bearings_from_pixels``
+EPnP                        ``epnp``（4 个控制点 + 零空间 + 批量 GN，O(n)）
 =========================  ================================================
 """
 
@@ -79,12 +92,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .geometry import (
-    _adaptive_iters,
-    normalize_points,
-    rodrigues,
-    rot_to_rvec,
-)
+from .geometry import _adaptive_iters
 
 __all__ = [
     "normalize_observations",
@@ -92,6 +100,7 @@ __all__ = [
     "essential_5point",
     "ransac_essential_5point",
     "p3p",
+    "epnp",
 ]
 
 
@@ -541,3 +550,356 @@ def _triangle_pose(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.nda
     rot = np.column_stack([f1, f2, f3]) @ np.column_stack([e1, e2, e3]).T
     tvec = dst[0] - rot @ src[0]
     return rot, tvec
+
+
+# --------------------------------------------------------------------------- #
+# 5. EPnP：4 个控制点 + O(n) 的 PnP
+# --------------------------------------------------------------------------- #
+def epnp(
+    points3d: np.ndarray,
+    points2d: np.ndarray,
+    k: np.ndarray | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """EPnP（Lepetit et al. 2009）：**4 点起、复杂度 O(n)** 的 PnP。
+
+    和 P3P 的关系：P3P 是 3 点恰好解出 6 自由度位姿（最多 4 组解，每点都要
+    参与多项式运算）；EPnP 把已知三维点先"压缩"到 4 个虚拟控制点上——
+    世界坐标下控制点的位置与两两距离都是**事先已知**的，未知量只剩 4 个控制点
+    在相机系下的坐标（12 个），每个对应点给 2 个线性投影方程。因为控制点之间
+    的 6 个距离不随相机运动改变，解完线性方程后用这 6 个距离约束把解从
+    零空间里挑出来即可。整个过程只对 12 列的矩阵做一次 SVD，与点数 n 无关，
+    所以从 4 个点到上千个点，单次求解耗时几乎一样。
+
+    四个控制点怎么来
+    ----------------
+    取点云质心 ``c₁``，再取散布矩阵的三个主轴方向 ``v₁,v₂,v₃``，令
+    ``c_{j+1} = c₁ + s_j·v_j``（``s_j`` 为该方向标准差）。质心精确落在点的
+    中心，四个控制点张成一个四面体；每个点的重心坐标
+    ``α_i``（`Σ_j α_ij c_j = p_i, Σ_j α_ij = 1`）在 EPnP 里是常量，不随位姿变。
+
+    零空间与 β
+    ----------
+    记 4 个控制点的相机坐标为 12 维向量 ``c``，则 ``M c = 0``（M 是 2n×12）。
+    取 M 最小的 4 个右奇异向量 ``v^(1..4)``，写成 ``c = β₁v^(1)+…+β₄v^(4)``。
+    6 对控制点距离给出 6 个关于 β 的二次方程
+    ``‖(B_j−B_l)β‖² = ‖c_j^w−c_l^w‖²``。本实现先用二次单项式 ``β_iβ_j``
+    把方程线性化求几组近似初值，再用阻尼 Gauss–Newton 精化，得到候选 β。
+
+    两个必须保留的细节
+    ------------------
+    1. **±β 都要试**：M c = 0 与距离约束在 c → −c 下都不变，所以 β 与 −β
+       给出同一组距离残差；但点云绕相机中心反演是 det=−1 的反射，只有其中
+       一个符号经 Kabsch 对齐（强制 det=+1）后才是真位姿，另一个符号只能勉强
+       拼出一个错旋转。本实现在对齐阶段对 ±β 各做一次 Kabsch 并按重投影误差
+       排序，而不是在 β 阶段就把符号定死。
+    2. **对齐残差过滤**：Kabsch 对齐后的控制点残差相对点云尺度超过阈值说明
+       这个 β 根本不是一个刚体变换的相机系坐标（例如上面那个错误符号），
+       直接丢弃，避免给 RANSAC 递一个"恰好有点在相机前"的假候选。
+
+    为什么不用 4 点就完事
+    --------------------
+    4 点时 M 是 8×12，零空间恰好 4 维，等价于最小配置，所以同样有多解；
+    n 越大，M 多出的行把零空间压得越窄，β 越唯一、噪声平均得越好。
+    这正是它相对 P3P 的价值：**用 4 个点采样（比 3 点更抗噪、更少退化），
+    又用全部 n 个点解同一个线性系统（比只用 4 个点准确得多）**。
+
+    Args:
+        points3d: ``(N, 3)`` 世界点，``N ≥ 4``。
+        points2d: ``(N, 2)`` 像素坐标。
+        k: ``3×3`` 内参。``None`` 时 ``points2d`` 按归一化相机坐标处理。
+
+    Returns:
+        候选 ``(R, t)`` 列表，按**全体点的重投影 RMS** 升序；通常只有 1 个，
+        噪声大或 4 点最小配置时可能多个。
+
+    Raises:
+        ValueError: 点数不足 4、数量不匹配，或点云完全退化（全部重合）。
+    """
+    x = np.asarray(points3d, dtype=np.float64)
+    uv_full = np.asarray(points2d, dtype=np.float64)
+    if x.ndim != 2 or x.shape[1] != 3:
+        raise ValueError("三维点形状应为 (N, 3)")
+    if uv_full.ndim != 2 or uv_full.shape[1] < 2:
+        raise ValueError("像素点形状应为 (N, 2)")
+    x = x.reshape(-1, 3)
+    uv_pix = uv_full[:, :2]
+    if x.shape[0] != uv_pix.shape[0]:
+        raise ValueError("三维点与像素点数量不一致")
+    n = x.shape[0]
+    if n < 4:
+        raise ValueError("EPnP 至少需要 4 个点")
+    uv = normalize_observations(uv_pix, k)
+
+    # ---- 1. 控制点（世界系）：质心 + 三个主轴 ----
+    center = x.mean(axis=0)
+    centered = x - center
+    cov = centered.T @ centered / n
+    eigvals, eigvecs = np.linalg.eigh(cov)           # eigh 返回升序
+    eigvals = eigvals[::-1]
+    axes = eigvecs[:, ::-1].T                        # (3, 3) 每行一个主轴
+    sig = np.sqrt(np.maximum(eigvals, 0.0))
+    if sig[0] < 1e-12:
+        raise ValueError("EPnP 退化：所有三维点重合")
+    # 共面点（标定板、桌面）的第三个特征值为 0。取一个 5% 的托底尺度，
+    # 保证控制点四面体不退化（Kabsch 才能稳定判 det），而点的重心坐标
+    # 在第四个控制点上接近 0，不会引入虚假信息。
+    sig = np.maximum(sig, 0.05 * sig[0])
+    ctrl_w = np.vstack([center] + [center + sig[i] * axes[i] for i in range(3)])
+
+    # ---- 2. 重心坐标 α（n×4），与位姿无关，算一次 ----
+    basis_w = (ctrl_w[1:] - ctrl_w[0]).T             # 3×3，列是 c₂−c₁, c₃−c₁, c₄−c₁
+    lam = np.linalg.solve(basis_w, centered.T).T     # (n, 3)
+    alpha = np.column_stack([1.0 - lam.sum(axis=1), lam])
+
+    # ---- 3. 线性系统 M·c = 0（2n×12） ----
+    # 未知量排列：[c₁x,c₁y,c₁z, c₂x,…,c₄z]。
+    # 投影方程：Σ_j α_ij c_jx − u_i Σ_j α_ij c_jz = 0（y 同理）。
+    m_mat = np.zeros((2 * n, 12), dtype=np.float64)
+    for j in range(4):
+        aj = alpha[:, j]
+        m_mat[0::2, 3 * j] = aj
+        m_mat[0::2, 3 * j + 2] = -uv[:, 0] * aj
+        m_mat[1::2, 3 * j + 1] = aj
+        m_mat[1::2, 3 * j + 2] = -uv[:, 1] * aj
+    # 注意 full_matrices：n≥6 时 2n≥12，关掉它避免生成 (2n)×(2n) 的左奇异矩阵
+    # （n=1000 默认要好几秒、内存也撑爆）；但 n=4/5 时 2n<12，零空间那 12−2n 维
+    # 只存在于补全后的右奇异矩阵里，此时必须保留 full_matrices=True 才有 12 行 vt。
+    _u, _s, vt = np.linalg.svd(m_mat, full_matrices=(2 * n < 12))
+    # 最小奇异值在前：无噪声且 n≥6 时第一列就是真解方向，后三列是零空间残余
+    basis = vt[-4:][::-1].T                          # (12, 4)
+    blocks = [basis[3 * j : 3 * j + 3, :] for j in range(4)]   # 每个控制点 3×4
+
+    # ---- 4. 6 个距离约束：βᵀ Q_p β = d_p² ----
+    pairs = [(j, l) for j in range(4) for l in range(j + 1, 4)]
+    qs = np.empty((6, 4, 4), dtype=np.float64)
+    d2 = np.empty(6, dtype=np.float64)
+    for p, (j, l) in enumerate(pairs):
+        diff = blocks[j] - blocks[l]
+        qs[p] = diff.T @ diff
+        d = float(np.linalg.norm(ctrl_w[j] - ctrl_w[l]))
+        d2[p] = d * d
+
+    inv_d2 = 1.0 / d2
+    two_inv_d2 = 2.0 * inv_d2
+
+    def _residuals_batch(beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """批量相对距离残差与雅可比。
+
+        ``beta`` 形状 ``(S, 4)``，返回 ``val (S, 6)`` 与 ``jac (S, 6, 4)``：
+        ``r_p = βᵀQ_pβ/d_p² − 1``，``∂r_p/∂β = 2Q_pβ/d_p²``。
+        """
+        quad = np.einsum("pij,sj->spi", qs, beta)     # (S, 6, 4) = Q_p·β_s
+        val = np.einsum("spi,si->sp", quad, beta) * inv_d2[None, :] - 1.0
+        jac = quad * two_inv_d2[None, :, None]
+        return val, jac
+
+    def _refine_betas(beta0: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """批量阻尼 Gauss–Newton：所有初值并排迭代，避免几十次 Python 循环。
+
+        每个初值独立维护自己的阻尼系数 ``lam``：某一步让残差下降就接受并
+        缩小阻尼，否则拒绝并放大阻尼。四维法方程只有 4×4，用一次
+        ``np.linalg.solve`` 批量解掉 S 个线性系统。
+        """
+        beta = np.array(beta0, dtype=np.float64, copy=True)   # (S, 4)
+        s_count = beta.shape[0]
+        lam = np.full(s_count, 1e-3)
+        val, jac = _residuals_batch(beta)
+        cost = np.sum(val * val, axis=1)
+        active = np.ones(s_count, dtype=bool)
+        stall = np.zeros(s_count, dtype=np.intp)          # 连续被拒次数
+        eye_idx = np.arange(4)
+        for _ in range(15):
+            if not active.any():
+                break
+            idx = np.nonzero(active)[0]
+            j = jac[idx]                                  # (m, 6, 4)
+            v = val[idx]                                  # (m, 6)
+            jtj = np.einsum("spi,spj->sij", j, j)        # (m, 4, 4)
+            g = np.einsum("spi,sp->si", j, v)            # (m, 4)
+            reg = jtj.copy()
+            # 对角阻尼按 JᵀJ 的对角量级缩放（Marquardt），β 各分量量级差大时也稳
+            diag = np.maximum(np.einsum("sii->si", jtj), 1e-18)
+            reg[:, eye_idx, eye_idx] += lam[idx, None] * diag
+            try:
+                step = np.linalg.solve(reg, -g[..., None])[..., 0]
+            except np.linalg.LinAlgError:
+                # 极端退化时逐项注释掉无法求解的，继续跑其余的
+                step = np.zeros_like(g)
+                for t in range(idx.size):
+                    try:
+                        step[t] = np.linalg.solve(reg[t], -g[t])
+                    except np.linalg.LinAlgError:
+                        step[t] = 0.0
+            trial = beta[idx] + step
+            tv, tj = _residuals_batch(trial)
+            tc = np.sum(tv * tv, axis=1)
+            accept = tc < cost[idx]
+            acc_idx = idx[accept]
+            beta[acc_idx] = trial[accept]
+            val[acc_idx] = tv[accept]
+            jac[acc_idx] = tj[accept]
+            cost[acc_idx] = tc[accept]
+            step_norm = np.sqrt(np.sum(step * step, axis=1))
+            beta_norm = np.sqrt(np.sum(beta[idx] * beta[idx], axis=1))
+            converged = accept & (step_norm < 1e-9 * (1.0 + beta_norm))
+            lam[acc_idx] = np.maximum(lam[acc_idx] * 0.3, 1e-12)
+            stall[acc_idx] = 0
+            rej_idx = idx[~accept]
+            lam[rej_idx] *= 10.0
+            stall[rej_idx] += 1
+            # 连续 5 次都降不下去 → 已在局部极小附近，停止浪费迭代
+            active[rej_idx[stall[rej_idx] >= 5]] = False
+            active[acc_idx[converged[accept]]] = False
+        return beta, cost
+
+    # ---- 5. 初值：把 10 个二次单项式 β_iβ_j 线性化 ----
+    # 6 个方程对 10 个二次单项式欠定，不能直接定出 β。这里照 EPnP 的标准
+    # 做法：先在"假设 β_m 与其余变量相乘"的 4 维子空间上求最小二乘近似
+    #   L[:, (m,0)…(m,3)] · b ≈ d²  ⇒  β_m² = b_m,  β_j = b_j / β_m
+    # 对 m=0..3 各做一次，再补上只用两个变量的近似（β_a,β_b，其余为 0）。
+    # 这些初值结构上贴近真实 β；若只用"最小范数解取最大特征向量"作初值，
+    # 本仓库实测会落进残差 1e3 的坏极小值。
+    mono_pairs = [(a, b) for a in range(4) for b in range(a, 4)]
+    mono_index = {pair: idx for idx, pair in enumerate(mono_pairs)}
+    l_mat = np.zeros((6, 10), dtype=np.float64)
+    for p in range(6):
+        q = qs[p]
+        for m, (a, b) in enumerate(mono_pairs):
+            l_mat[p, m] = q[a, a] if a == b else 2.0 * q[a, b]
+
+    starts: list[np.ndarray] = []
+
+    def _add_start(beta0: np.ndarray) -> None:
+        if np.all(np.isfinite(beta0)) and float(np.linalg.norm(beta0)) > 1e-12:
+            starts.append(beta0)
+
+    for m in range(4):
+        cols = [mono_index[(min(m, j), max(m, j))] for j in range(4)]
+        b4, *_ = np.linalg.lstsq(l_mat[:, cols], d2, rcond=None)
+        # 近似解允许 b4[m] 为负（最小二乘近似在噪声下不保证正定），取绝对值
+        # 开根；正负号交给第 6 步分别试。只跳过硬零（那一维根本不可观）。
+        if abs(float(b4[m])) < 1e-12:
+            continue
+        s = np.sqrt(abs(float(b4[m])))
+        beta0 = np.zeros(4, dtype=np.float64)
+        beta0[m] = s
+        for j in range(4):
+            if j != m:
+                beta0[j] = b4[j] / s
+        _add_start(beta0)
+    for a in range(4):
+        for b in range(a + 1, 4):
+            cols = [mono_index[(a, a)], mono_index[(a, b)], mono_index[(b, b)]]
+            b3, *_ = np.linalg.lstsq(l_mat[:, cols], d2, rcond=None)
+            sa, sb = float(np.sqrt(abs(b3[0]))), float(np.sqrt(abs(b3[2])))
+            if sa < 1e-12 or sb < 1e-12:
+                continue
+            if b3[1] < 0.0:
+                sa = -sa
+            beta0 = np.zeros(4, dtype=np.float64)
+            beta0[a] = sa
+            beta0[b] = sb
+            _add_start(beta0)
+    # 再补一组与具体数值无关的"均衡方向"（4 阶 Hadamard 的 4 行），按最优尺度
+    # 缩放。上面两组初值都建立在"某个 β_m 主导"的假设上，当 4 点最小配置下
+    # 四个分量都很显著（真实情况）时可能全部落进错误盆地；这 4 个方向是纯
+    # 几何上的兜底，不做任何分量主导假设。
+    for row in (
+        np.array([1.0, 1.0, 1.0, 1.0]),
+        np.array([1.0, -1.0, 1.0, -1.0]),
+        np.array([1.0, 1.0, -1.0, -1.0]),
+        np.array([1.0, -1.0, -1.0, 1.0]),
+    ):
+        u = row / 2.0
+        a_p = np.einsum("i,pij,j->p", u, qs, u)
+        if float(np.mean(a_p)) <= 1e-15:
+            continue
+        scale = float(np.sqrt(np.mean(d2) / np.mean(a_p)))
+        _add_start(scale * u)
+
+    # 批量精化所有初值，再合并收敛到同一方向的解
+    beta_sols: list[tuple[np.ndarray, float]] = []
+    starts_arr = np.array([b0 for b0 in starts if np.all(np.isfinite(b0))], dtype=np.float64)
+    if starts_arr.size:
+        beta_all, cost_all = _refine_betas(starts_arr)
+        for k in np.argsort(cost_all):
+            beta = beta_all[k]
+            cost = float(cost_all[k])
+            nd = float(np.sqrt(beta @ beta))
+            if not np.all(np.isfinite(beta)) or nd < 1e-12:
+                continue
+            duplicate = False
+            for prev, _c in beta_sols:
+                cos = abs(float(beta @ prev)) / (nd * float(np.sqrt(prev @ prev)))
+                if cos > 1.0 - 1e-8:
+                    duplicate = True
+                    break
+            if not duplicate:
+                beta_sols.append((beta, cost))
+
+    # 只保留距离约束残差在最优点附近的解：无噪声时真解 cost ~ 1e-28，
+    # 其余局部极小值动辄 1e-1 —— 它们满足 Kabsch 的几何过滤，但重投影
+    # 达几百像素，作为候选只会拖慢 RANSAC 打分。留 100 倍余量给多解歧义。
+    if beta_sols:
+        best_cost = beta_sols[0][1]
+        cutoff = max(best_cost * 100.0, best_cost + 1e-8)
+        beta_sols = [item for item in beta_sols if item[1] <= cutoff]
+
+    # ---- 6. β → 控制点相机坐标 → Kabsch → (R, t) ----
+    if not beta_sols:
+        return []
+    ctrl_scale = float(np.sqrt(np.mean(np.sum((ctrl_w - center) ** 2, axis=1))))
+    block_arr = np.stack(blocks, axis=0)                  # (4, 3, 4)
+    # 每个 β 方向都试 + 与 − 两个符号：目标函数在 β→−β 下不变（M c = 0 与距离
+    # 约束都齐次），但 Kabsch 强制 det = +1，只有一侧能对齐成真正的刚体变换
+    betas = np.array([b for b, _c in beta_sols], dtype=np.float64)
+    betas = np.vstack([betas, -betas])                    # (S, 4)
+    ctrl_c = np.einsum("jab,kb->kja", block_arr, betas)   # (S, 4, 3)
+
+    # 批量 Kabsch（一次对 S 个 3×3 协方差做 SVD），避免逐候选做 Python 循环
+    mu_w = ctrl_w.mean(axis=0)
+    hs = ctrl_w - mu_w                                    # (4, 3)
+    mu_c = ctrl_c.mean(axis=1)                            # (S, 3)
+    hd = ctrl_c - mu_c[:, None, :]                        # (S, 4, 3)
+    h_mat = np.einsum("ia,sib->sab", hs, hd)              # (S, 3, 3) = hsᵀ·hd
+    u_svd, _sv, vt_svd = np.linalg.svd(h_mat)
+    det = np.linalg.det(np.matmul(vt_svd.transpose(0, 2, 1), u_svd.transpose(0, 2, 1)))
+    det_sign = np.where(det < 0.0, -1.0, 1.0)             # 强制 det(R) = +1
+    dmat = np.zeros_like(h_mat)
+    dmat[:, 0, 0] = 1.0
+    dmat[:, 1, 1] = 1.0
+    dmat[:, 2, 2] = det_sign
+    rot_all = vt_svd.transpose(0, 2, 1) @ dmat @ u_svd.transpose(0, 2, 1)   # (S, 3, 3)
+    t_all = mu_c - np.einsum("sab,b->sa", rot_all, mu_w)                    # (S, 3)
+
+    # 过滤 1：对齐残差。反射侧（错符号）的 Kabsch 对不上，残差是点云尺度量级
+    aligned = ctrl_w @ rot_all.transpose(0, 2, 1) + t_all[:, None, :]      # (S, 4, 3)
+    align_rms = np.sqrt(np.mean(np.sum((aligned - ctrl_c) ** 2, axis=2), axis=1))
+    keep = align_rms <= 0.2 * ctrl_scale
+
+    # 过滤 2：全体点必须在相机前方；顺便批量算出每个候选的重投影 RMS 供排序
+    # 用 matmul（BLAS 批处理）而不是 einsum：n=1000 时前者快一个数量级
+    xc_all = x @ rot_all.transpose(0, 2, 1) + t_all[:, None, :]           # (S, n, 3)
+    depth_ok = np.all(xc_all[..., 2] > 1e-9, axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pred_all = xc_all[..., :2] / xc_all[..., 2:3]
+        rms_all = np.sqrt(np.mean(np.sum((pred_all - uv[None, :, :]) ** 2, axis=2), axis=1))
+    keep &= depth_ok & np.isfinite(rms_all)
+
+    poses_with_rms: list[tuple[np.ndarray, np.ndarray, float]] = []
+    for s_idx in np.nonzero(keep)[0]:
+        rot = rot_all[s_idx]
+        tvec = t_all[s_idx]
+        duplicate = False
+        for prev_rot, prev_t, _prev_rms in poses_with_rms:
+            if (
+                float(np.linalg.norm(rot - prev_rot)) < 1e-6
+                and float(np.linalg.norm(tvec - prev_t)) < 1e-6 * (1.0 + ctrl_scale)
+            ):
+                duplicate = True
+                break
+        if not duplicate:
+            poses_with_rms.append((rot, tvec, float(rms_all[s_idx])))
+
+    poses_with_rms.sort(key=lambda item: item[2])
+    return [(rot, tvec) for rot, tvec, _rms in poses_with_rms]

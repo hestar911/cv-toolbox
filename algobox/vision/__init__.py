@@ -22,7 +22,7 @@
 * :mod:`~algobox.vision.edges`       —— Sobel 梯度、Canny（含 Otsu 自动阈值）、LoG
 * :mod:`~algobox.vision.corners`     —— Harris / Shi-Tomasi、X 角点校验、亚像素精化
 * :mod:`~algobox.vision.geometry`    —— 基础/本质矩阵、三角化、PnP、立体矫正、手眼标定
-* :mod:`~algobox.vision.minimal_solvers` —— 5 点法本质矩阵、P3P（最小配置，采样少 3 个点）
+* :mod:`~algobox.vision.minimal_solvers` —— 5 点法本质矩阵、P3P、EPnP（最小配置求解器）
 * :mod:`~algobox.vision.hough`       —— Hough 直线 / 圆检测
 * :mod:`~algobox.vision.matching`    —— NCC 模板匹配、多尺度、峰值提取
 * :mod:`~algobox.vision.detection`   —— IoU、NMS、Soft-NMS、AP/mAP
@@ -87,6 +87,7 @@ from .hough import draw_line_segments, hough_circles, hough_line_segments, hough
 from .matching import find_peaks, match_template, match_template_multiscale, ncc_map
 from .minimal_solvers import (
     bearings_from_pixels,
+    epnp,
     essential_5point,
     normalize_observations,
     p3p,
@@ -166,6 +167,7 @@ __all__ = [
     "essential_5point",
     "ransac_essential_5point",
     "p3p",
+    "epnp",
     # hough
     "hough_lines",
     "hough_line_segments",
