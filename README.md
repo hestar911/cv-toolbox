@@ -46,6 +46,7 @@
 | **相机标定** | `projects/camera_calib` | 归一化 DLT 单应、张正友内参、LM 重投影优化、去畸变 |
 | **多视图几何** | `vision.geometry` | 归一化 8 点法、本质矩阵分解、三角化、PnP（DLT/LM/RANSAC）、立体矫正、AX=XB |
 | **最小配置求解器** | `vision.minimal_solvers` | **5 点法本质矩阵**（10 阶 action matrix）、**P3P**（Grunert 四次多项式）、**EPnP**（4 个控制点 + O(n) 零空间 + 批量 GN） |
+| **光束法平差与 SfM** | `vision.sfm` | **Schur 补 LM + 解析 Jacobian + Huber IRLS**、多视图三角化、Umeyama 相似对齐、**增量式 SfM**（5 点法初始化 + P3P 注册 + 联合 BA） |
 | **Hough 变换** | `vision.hough` | 直线投票、**圆检测（含梯度约束）**、峰值提取、线段还原 |
 | **模板匹配** | `vision.matching` | NCC 响应图（FFT / 直接卷积双路径）、多尺度、峰值抑制 |
 | 目标检测后处理 | `vision.detection` | IoU 矩阵、NMS、Soft-NMS |
@@ -65,7 +66,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（255 个用例）
+# 跑测试（323 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 # CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
@@ -116,9 +117,9 @@ Pd–Fa 曲线（5 个工作点 × 3 个数据集），而不是挑一个"最优
 python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted --baseline
 ```
 
-## 七个完整项目 `projects/`
+## 八个完整项目 `projects/`
 
-算法算子之外，仓库里还有七个**端到端小项目**，把算子串成能解决实际问题的流水线，
+算法算子之外，仓库里还有八个**端到端小项目**，把算子串成能解决实际问题的流水线，
 并用带真值的合成数据 / 公开数据集给出可验证指标。详见 [`projects/README.md`](projects/README.md)。
 
 | 项目 | 解决的问题 | 客观指标 | 对照方法 |
@@ -131,6 +132,7 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px） |
 | [`pose_estimate`](projects/pose_estimate/) | 两视图相对位姿、已知三维点的绝对位姿、相机与机械臂的外参 | 位姿旋转误差 **0.03°**（0.5 px 噪声）、三角化 PSNR 级精度、双目矫正行坐标差 **1.7e-13 px**、手眼 **0.25°/1.6 mm** | 未归一化 8 点法（2 px 噪声下旋转差 4.6 倍）、纯 DLT（噪声下差一个量级）、无 RANSAC（30% 外点直接崩） |
 | [`minimal_solver`](projects/minimal_solver/) | 误匹配多时把 RANSAC 采样点数从 8/6 压到 5/4/3；内点够多时换 EPnP 用全部点平均噪声 | 5 点法 E 误差 **2.6e-14**、P3P 旋转误差 **6.8e-08°**、EPnP 无噪声 **1e-11°**；**外点 70% 时 8 点法崩（113°）、5 点法仍 0.19°；外点 70% 时 6 点 DLT 崩（162°）、P3P 仍 0.000°**；EPnP 1 px 噪声下 **4 点 0.64° → 200 点 0.039°** | 8 点法 / 6 点 DLT（采样成本 w⁸ / w⁶）；EPnP 的外点 ≥70% 档不如 P3P |
+| [`sfm`](projects/sfm/) | 多视图位姿与结构各自局部估计、误差互相累积；缺观测与粗差下怎么联合优化 | BA 无噪声扰动 **cost 1.5e5 → 7e-21（10 轮）**、位姿误差 **1.4e-10°**；增量式 SfM（0.5 px 噪声，6 相机×200 点，5 种子）加 BA：**重投影 0.745→0.607 px、旋转 0.21°→0.13°、点 0.0149→0.0108**；无噪声 SfM 拍到机器精度；10% 40 px 粗差下线性 **3.4°**、Huber δ=2 **1.16°**、剔除后 **0.32°** | 不加 BA 的增量式 SfM；线性最小二乘 vs Huber IRLS；缺失观测 0~50% 对照 |
 
 ```bash
 python projects/ir_small_target/demo.py    # 顶帽 + CFAR 阈值
@@ -141,6 +143,7 @@ python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 去畸变
 python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
 python projects/minimal_solver/demo.py     # 5 点法 / P3P / EPnP + 采样成本与全点平均对照
+python projects/sfm/demo.py                # BA 收敛 / 加不加 BA / 噪声与相机数 / 缺失观测 / Huber
 ```
 
 ## 目录结构
@@ -156,6 +159,7 @@ cv-toolbox/
 │   │   ├── corners.py      Harris / Shi-Tomasi + X 角点校验 + 亚像素精化
 │   │   ├── geometry.py     基础/本质矩阵、三角化、PnP、立体矫正、手眼标定
 │   │   ├── minimal_solvers.py 5 点法本质矩阵、P3P、EPnP（最小配置求解器）
+│   │   ├── sfm.py          光束法平差（Schur 补 LM）、多视图三角化、增量式 SfM
 │   │   ├── hough.py        Hough 直线 + 圆检测
 │   │   ├── matching.py     NCC 模板匹配（FFT/直接双路径）+ 多尺度
 │   │   ├── detection.py    IoU / NMS / AP / mAP
@@ -166,7 +170,7 @@ cv-toolbox/
 │   ├── search/           # 二分及变体
 │   ├── graphs/           # Dijkstra、拓扑排序
 │   └── dp/               # 动态规划题解
-├── projects/             # ★ 七个端到端项目（详见 projects/README.md）
+├── projects/             # ★ 八个端到端项目（详见 projects/README.md）
 │   ├── ir_small_target/    红外小目标检测：顶帽 + CFAR 阈值
 │   │   ├── dataset_eval.py   真实数据集评测（NUAA / IRSTD-1k / NUDT）
 │   │   └── results/          实测结果与 Pd–Fa 曲线
@@ -181,9 +185,12 @@ cv-toolbox/
 │   ├── pose_estimate/      多视图几何：对极约束 + PnP + 立体测距 + 手眼标定
 │   │   ├── scene.py          带真值的合成场景（两视图 / 深度层 / AX=XB）
 │   │   └── demo.py           六节演示（每节都有真值指标与对照方法）
-│   └── minimal_solver/     最小配置求解器：5 点法 + P3P + EPnP
-│       └── demo.py           六节演示（采样成本 / 四解歧义 / 外点率扫描 / EPnP）
-├── tests/                # 302 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解断言）
+│   ├── minimal_solver/     最小配置求解器：5 点法 + P3P + EPnP
+│   │   └── demo.py           六节演示（采样成本 / 四解歧义 / 外点率扫描 / EPnP）
+│   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
+│       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
+│       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
+├── tests/                # 323 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解、SfM 断言）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -423,6 +430,50 @@ EPnP 的求解链条是：点云 → 4 个控制点（质心 `c₁` + 散布矩�
 外点率上来后它的 4 点采样（`w⁴`）和每轮几轮 GN 都比 P3P 贵，外点 ≥70% 时不如 P3P；
 它的定位是常规 PnP 的主力：内点够多时一次吃下全部点，4 点→200 点旋转误差降 16 倍。
 
+### 光束法平差与增量式 SfM `vision.sfm`
+
+前面的三角化与 PnP 都是"局部"估计：一个点只用自己的观测、一台相机只解自己的位姿，
+误差互不反馈。BA 把两者放进同一个最小二乘，同时优化 m 台相机位姿与 n 个三维点，
+最小化全部观测的重投影误差：
+
+| 函数 | 作用 | 数学核心 |
+|---|---|---|
+| `bundle_adjust` | 联合优化位姿与结构 | 解析 Jacobian + LM + Schur 补；位姿**左乘扰动** `R'=exp([δω]×)R`、`t'=t+δt`；Huber IRLS |
+| `triangulate_multiview` | N 个点 × V 个视图的线性三角化 | 每视角 2 行 `uP₃−P₁`、`vP₃−P₂`，批量 SVD 取最小奇异向量 |
+| `align_similarity` | 两个点云间的相似变换 | Umeyama：去质心 → SVD → 强制 det=+1 → `s=tr(D·E)/σ_x²` |
+| `incremental_sfm` | 从 uv 轨迹增量重建 | 初始像对（5 点 RANSAC + cheirality + 两视图 BA）→ P3P 注册 → 新轨迹三角化 → 每次注册后联合 BA |
+
+四处只有推导清楚才不会写错的地方：
+
+- **Schur 补的 `S = U − Σ_p W_p V_p⁻¹ W_pᵀ` 是稠密 6m×6m，不是每相机一个 6×6**。
+  点块 V 是 3×3 块对角，消去点后，同一台相机内部与**共享同一点的相机对**之间都会产生
+  交叉块 `W_{c1,p} V_p⁻¹ W_{c2,p}ᵀ`。按 (相机, 点) 对各自成块会只剩对角块，表现为
+  cost 线性缓降、40 轮仍停在中途（第一版实测 0.117，而同配置稠密 LM 10 轮就 1e-25）。
+  按点把该点全部相机堆成 `(m,n,6,3)` 的 `W_blk`，再
+  `S4 -= einsum("cnik,lnjk->cilj", B, W_blk)` 才与显式 Schur 逐块一致。
+- **初始像对必须先两视图 BA，再按阈值筛点**。窄视场 + 0.5 px 噪声下，5 点法的代数解
+  旋转可偏 0.77°，用这个 `E` 三角化 150 个点重投影全是 ~4.6 px，按 `max_reproj_error=4`
+  筛会整对误杀（只剩 5 个点，初始化直接失败）。候选筛选只查"有限 + 正深度"，选中最佳
+  像对后先做一次两视图 BA（残差 0.32 px、旋转误差 0.24°），再按阈值筛点。
+- **规范自由度必须固定，且真值要先对齐到固定相机**。单目 BA 有 7 个不可观自由度
+  （旋转 3、平移 3、全局尺度 1）。默认固定 0 号相机，无观测的相机也自动视为固定；
+  固定 0 号相机意味着解只能在 `R₀=I, t₀=0` 的切片上达到零代价——`make_orbit_scene`
+  末尾把整个场景变换到 0 号相机系，否则真值 cost 停在 150 而不是 1e-24。尺度方向由
+  LM 阻尼保持在初值附近，不做显式归一化。
+- **Huber 对二维残差模长做 IRLS**：`‖r‖≤δ` 权重 1，否则 `w=δ/‖r‖`，`√w` 同时缩残差
+  与 Jacobian，cost 用 `δ(‖r‖−δ/2)`。它把 10% 的 40 px 粗差从平方项降成线性：
+  旋转从 3.4° 降到 1.2°、点 RMS 减半，但真正干净的做法仍是先剔外点（0.32°）。
+
+`projects/sfm/demo.py` 的实测（合成数据，全项对真值）：
+
+| 实验 | 结果 |
+|---|---|
+| BA 从扰动初值（无噪声、4 相机×80 点） | cost **1.5e5 → 7e-21（10 轮）**，旋转误差 3.02° → **1.4e-10°**，实际 19 轮收敛 |
+| 增量式 SfM 加/不加 BA（0.5 px，6 相机×200 点，5 种子） | RMS 0.745→**0.607 px**；旋转 0.208°→**0.131°**；点 RMS 0.0149→**0.0108** |
+| 噪声扫描 0 / 0.25 / 0.5 / 1 / 2 px（5 相机×150 点） | 旋转 0 → 0.044° → 0.087° → 0.178° → 0.453°（≈线性） |
+| 缺失观测 0→50%（保留 52%） | 仍 6/6 注册、150/150 点；旋转 0.052°→0.136°，点 0.0086→0.0277 |
+| 10% 观测平移 40 px | 线性 3.41°；Huber δ=2 1.16°；已知外点剔除 0.32° |
+
 ### 阈值 `vision.threshold`
 
 三种方法对应三种光照条件：
@@ -529,8 +580,11 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - **5 点法陡峭于数值条件**：零空间 4 维基对输入量级敏感，`K` 空白或焦距差异极大
   （>10×）时 10 阶 action matrix 的特征值会成对变复数，候选数骤降。工程上应先
   把点转到归一化相机坐标，本模块就是这么做的，但没有做进一步的"尺度平衡"。
-- **没有做光束法平差（BA）**：三角化与位姿是分开估计的，多视图的联合优化（同时优化
-  所有位姿与结构）未实现；增量式 SfM 也就没做成。
+- **SfM 是"轨迹输入、定内参"的简化版**：`incremental_sfm` 直接吃 2D 轨迹
+  （相机×点×2），不做特征检测/匹配，也不优化相机内参或径向畸变（所有视图共享同一个
+  `K`）；只处理已标定、无畸变、有共同可见点的有序集合，没有全局回环与重定位，
+  单目尺度由初始像对基线归一化（不是真实米制）；鲁棒核只有 Huber IRLS，
+  外点率高的观测仍应先经 RANSAC/阈值剔除（10% 粗差下 Huber 仍留 1.2° 偏差）。
 - **立体矫正不统一焦距**：只矫正朝向，两相机内参不同时还需 Bouguet 的 `alpha` 处理；
   也未做视差图计算（SGBM 那一类），`disparity_to_depth` 只负责几何换算。
 - **项目指标的双重来源**：`ir_small_target` 有真实数据集结果（RESULTS.md）与合成数据
@@ -551,7 +605,7 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - [x] 加 5 点法（Nistér）与 P3P，把高外点率下的采样成本降下来
 - [x] 加 EPnP（4 点、O(n) 的 PnP），内点够多时用全点平均噪声
 - [ ] 给 P3P 做解析消歧（Banno 等），并加 generalized camera 的 6 点法
-- [ ] 光束法平差（BA）+ 增量式 SfM，把多视图位姿与结构联合优化
+- [x] 光束法平差（BA）+ 增量式 SfM，把多视图位姿与结构联合优化
 - [x] 用外观特征扩展为 DeepSORT（手工 HSV 直方图 + 级联匹配），压 IDSW
 - [ ] 把手工外观特征换成 CNN ReID（128 维），并做外观/位置的 λ 加权的混合代价
 - [ ] 加入切向畸变 `p1,p2` 与 `k3`，支持鱼眼/广角镜头
@@ -573,6 +627,9 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - Haralick, R. M. et al. (1994). *Review and Analysis of Solutions of the Three Point Perspective Pose Estimation Problem.* IJCV 13(3).
 - Banno, A. (2021). *A P3P Problem Solver for Pose Estimation with Ambiguity.*
 - Lepetit, V., Moreno-Noguer, F., & Fua, P. (2009). *EPnP: An Accurate O(n) Solution to the PnP Problem.* IJCV 81(2).
+- Triggs, B., McLauchlan, P., Hartley, R., & Fitzgibbon, A. (2000). *Bundle Adjustment — A Modern Synthesis.*
+- Lourakis, M. & Argyros, A. (2009). *SBA: A Software Package for Generic Sparse Bundle Adjustment.* ACM TOMS 36(1).
+- Umeyama, S. (1991). *Least-Squares Estimation of Transformation Parameters Between Two Point Patterns.* TPAMI 13(4).
 
 ## 许可
 

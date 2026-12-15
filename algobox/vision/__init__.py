@@ -23,6 +23,7 @@
 * :mod:`~algobox.vision.corners`     —— Harris / Shi-Tomasi、X 角点校验、亚像素精化
 * :mod:`~algobox.vision.geometry`    —— 基础/本质矩阵、三角化、PnP、立体矫正、手眼标定
 * :mod:`~algobox.vision.minimal_solvers` —— 5 点法本质矩阵、P3P、EPnP（最小配置求解器）
+* :mod:`~algobox.vision.sfm`         —— 光束法平差（BA）、多视图三角化、增量式 SfM
 * :mod:`~algobox.vision.hough`       —— Hough 直线 / 圆检测
 * :mod:`~algobox.vision.matching`    —— NCC 模板匹配、多尺度、峰值提取
 * :mod:`~algobox.vision.detection`   —— IoU、NMS、Soft-NMS、AP/mAP
@@ -103,6 +104,12 @@ from .morphology import (
     opening,
     region_area,
 )
+from .sfm import (
+    align_similarity,
+    bundle_adjust,
+    incremental_sfm,
+    triangulate_multiview,
+)
 from .threshold import (
     binary_threshold,
     local_mean_threshold,
@@ -167,6 +174,11 @@ __all__ = [
     "essential_5point",
     "ransac_essential_5point",
     "p3p",
+    # sfm
+    "bundle_adjust",
+    "triangulate_multiview",
+    "align_similarity",
+    "incremental_sfm",
     "epnp",
     # hough
     "hough_lines",

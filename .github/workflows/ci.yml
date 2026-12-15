@@ -67,3 +67,4 @@ jobs:
           python projects/camera_calib/demo.py
           python projects/pose_estimate/demo.py
           python projects/minimal_solver/demo.py
+          python projects/sfm/demo.py
