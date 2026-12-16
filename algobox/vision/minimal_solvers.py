@@ -30,8 +30,11 @@
 就得面对**多项式方程组**，不能再靠线性化绕过去——这是前两个求解器的内容。
 第三个求解器 EPnP 走的是另一条路：它 4 点起、复杂度 O(n)，用 4 个虚拟控制点
 把全部对应点压进一个 12 列的线性系统，主要价值是内点够多时用全点平均噪声。
+第四个求解器 gP3P 把 P3P 推广到**广义相机**：每条观测射线有自己的原点 `o_i`
+与方向 `d_i`（多相机 rig、全景相机），模型 ``R X_i + t = o_i + s_i d_i``；三个
+距离约束仍是三个二次方程，消元到 8 次一元多项式，最多 8 组解。
 
-三个求解器的数学
+四个求解器的数学
 ----------------
 **5 点法（Nistér）**：5 个点给出 ``x₂ᵀ E x₁ = 0`` 的 5 个齐次方程，解空间是
 9 维线性空间里的 **4 维**零空间：
@@ -85,6 +88,8 @@ x 的 10 个根**，特征向量给出 ``(y, z)``，回代得到 10 个候选 ``
                             ``ransac_essential_5point``
 P3P                         ``p3p`` ``bearings_from_pixels``
 EPnP                        ``epnp``（4 个控制点 + 零空间 + 批量 GN，O(n)）
+广义相机 P3P                ``gp3p``（非共点射线：消元到 8 次一元多项式 + 三角对齐）
+                            ``gpnp_refine`` ``gpnp_ransac``（3 点采样 + 垂距内点）
 =========================  ================================================
 """
 
@@ -92,7 +97,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .geometry import _adaptive_iters
+from .geometry import _adaptive_iters, _levenberg_marquardt, rodrigues, rot_to_rvec
 
 __all__ = [
     "normalize_observations",
@@ -101,6 +106,9 @@ __all__ = [
     "ransac_essential_5point",
     "p3p",
     "epnp",
+    "gp3p",
+    "gpnp_refine",
+    "gpnp_ransac",
 ]
 
 
@@ -903,3 +911,419 @@ def epnp(
 
     poses_with_rms.sort(key=lambda item: item[2])
     return [(rot, tvec) for rot, tvec, _rms in poses_with_rms]
+
+
+# --------------------------------------------------------------------------- #
+# 6. 广义相机 P3P（gP3P）：每条观测自带射线原点与方向
+# --------------------------------------------------------------------------- #
+# 一元多项式在 s0 上的系数（升幂排列）：a[0] + a[1] s0 + a[2] s0² + ...
+def _upoly_add(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    n = max(len(a), len(b))
+    out = np.zeros(n, dtype=np.float64)
+    out[: len(a)] += a
+    out[: len(b)] += b
+    return out
+
+
+def _upoly_sub(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return _upoly_add(a, -np.asarray(b, dtype=np.float64))
+
+
+def _upoly_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return np.convolve(np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64))
+
+
+def _pair_mul(
+    x: tuple[np.ndarray, np.ndarray],
+    y: tuple[np.ndarray, np.ndarray],
+    q1: np.ndarray,
+    q0: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """在商环 ``R[s0][s1]/(s1² + q1(s0)s1 + q0(s0))`` 里做乘法。
+
+    元素写成 ``x0(s0) + x1(s0)·s1``（每个分量都是 s0 的多项式，升幂排列）。
+    乘积里出现 ``s1²`` 时用关系 ``s1² = −q1·s1 − q0`` 消掉，结果仍是一次。
+    """
+    a0, a1 = x
+    b0, b1 = y
+    c0 = _upoly_mul(a0, b0)
+    c1 = _upoly_add(_upoly_mul(a0, b1), _upoly_mul(a1, b0))
+    c2 = _upoly_mul(a1, b1)
+    c0 = _upoly_sub(c0, _upoly_mul(c2, q0))
+    c1 = _upoly_sub(c1, _upoly_mul(c2, q1))
+    return c0, c1
+
+
+def _upoly_eval(p: np.ndarray, x: float) -> float:
+    """升幂系数多项式在 x 处的值（Horner）。"""
+    acc = 0.0
+    for c in p[::-1]:
+        acc = acc * x + float(c)
+    return acc
+
+
+def gp3p(
+    points3d: np.ndarray,
+    origins: np.ndarray,
+    directions: np.ndarray,
+    eps: float = 1e-10,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """广义相机 P3P（gP3P）：3 个世界点 + 3 条**非共点**射线，求 rig 位姿。
+
+    普通相机的主光线都交于唯一光心，观测只能表示成方向 `f_i`（原点是 0）。
+    多相机 rig / 全景 / 镜像相机不同：每条观测射线有自己的**原点** `o_i` 与方向 `d_i`，
+    模型变成
+
+    .. math::
+
+        R X_i + t = o_i + s_i d_i,\\qquad s_i>0
+
+    未知量是位姿 6 自由度 + 三个深度 `s_1,s_2,s_3`；每点给 3 个方程，共 9 个。
+    对每个 `i,j` 要求相机系三点 `c_i=o_i+s_i d_i` 之间的距离等于世界系距离，
+    得到 3 个关于 `s_i` 的二次方程（每个只有 `s_i²+s_j²`、交叉项 `s_i s_j`、
+    线性项与常数项）：
+
+    .. math::
+
+        s_i^2+s_j^2-2(d_i\\cdot d_j)s_i s_j
+        +2(v_{ij}\\cdot d_i)s_i-2(v_{ij}\\cdot d_j)s_j
+        +\\|v_{ij}\\|^2-\\|X_i-X_j\\|^2=0,\\qquad v_{ij}=o_i-o_j
+
+    三个二次方程在三维空间里按 Bezout 最多 8 组解。本实现的消元链条：
+
+    1. `E_{01}` 对 `s_1` 是首一的：`s_1² = −q1(s0)s1 − q0(s0)`，用来把一切多项式
+       化到 `s0` 的多项式 + `s1` 一次的商环里；
+    2. `E_{02} − E_{12}` 消去 `s_2²` 后对 `s_2` 是线性的：`D s_2 + N = 0`；
+    3. 把 `s_2 = −N/D` 代回 `E_{02}` 并清分母，得到 `P4(s0,s1)`；把它按第 1 步的
+       关系约成 `A(s0) s1 + B(s0)`；
+    4. `A s1 + B = 0` 与 `E_{01}` 有公共根的条件是结式
+       `B² − q1·A·B + q0·A² = 0`，这是只含 `s0` 的一元多项式（≤ 8 次）；
+    5. 每个实根回代求 `s1`、`s2`，Newton 精化 3 个二次方程，要求深度全为正；
+       再由 `c_i = o_i + s_i d_i` 与 `_triangle_pose` 做三点刚体对齐得到 `(R,t)`。
+
+    和 `p3p` 的关系：所有 `o_i` 相同时退化为普通 P3P（最多 4 个正深度解）。
+    每个深度解都给出一个位姿，所以一次求解最多 8 个候选（实测正深度解 1~6 个），
+    仍然需要第 4 个点 / RANSAC 打分消歧。
+
+    Args:
+        points3d: ``(3, 3)`` 世界坐标三点，不能共线。
+        origins: ``(3, 3)`` 三条射线在相机 rig 坐标系下的原点（同一普通相机填全 0）。
+        directions: ``(3, 3)`` 射线方向（任意非零向量，内部归一化）。
+
+    Returns:
+        ``(R, t)`` 列表，长度 0–8（只保留正深度、残差通过且去重后的解）。
+
+    Raises:
+        ValueError: 形状不对、射线方向为零、世界点重合或共线。
+    """
+    pw = np.asarray(points3d, dtype=np.float64).reshape(3, 3)
+    oo = np.asarray(origins, dtype=np.float64).reshape(3, 3)
+    dd = np.asarray(directions, dtype=np.float64).reshape(3, 3)
+    if not (np.all(np.isfinite(pw)) and np.all(np.isfinite(oo)) and np.all(np.isfinite(dd))):
+        raise ValueError("输入包含非有限值")
+    dn = np.linalg.norm(dd, axis=1, keepdims=True)
+    if np.any(dn < 1e-12):
+        raise ValueError("射线方向不能为零向量")
+    d = dd / dn
+
+    # 与 p3p 相同的非退化检查：三点不能重合、不能共线
+    d01 = float(np.linalg.norm(pw[0] - pw[1]))
+    d02 = float(np.linalg.norm(pw[0] - pw[2]))
+    d12 = float(np.linalg.norm(pw[1] - pw[2]))
+    if min(d01, d02, d12) < eps:
+        raise ValueError("gP3P 的三个世界点不能重合")
+    area2 = float(np.linalg.norm(np.cross(pw[1] - pw[0], pw[2] - pw[0])))
+    if area2 < eps * max(d01, d02, d12) ** 2:
+        raise ValueError("gP3P 的三个世界点不能共线")
+
+    # 数值尺度：把世界点与射线原点同除 L，深度变量按同一比例缩放，方程系数回到 O(1)。
+    # 否则大场景下 s0 的 8 次一元多项式系数跨十几个数量级，求根精度会明显下降。
+    scale = (d01 + d02 + d12) / 3.0
+    ps = pw / scale
+    os_ = oo / scale
+
+    # 三个二次方程的系数：对 (i,j)=(0,1),(0,2),(1,2)
+    coeff: dict[tuple[int, int], dict[str, float]] = {}
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        v = os_[i] - os_[j]
+        coeff[(i, j)] = {
+            "a": -2.0 * float(d[i] @ d[j]),
+            "bi": 2.0 * float(v @ d[i]),
+            "bj": -2.0 * float(v @ d[j]),
+            "c": float(v @ v) - float(np.sum((ps[i] - ps[j]) ** 2)),
+        }
+    c01 = coeff[(0, 1)]
+    c02 = coeff[(0, 2)]
+    c12 = coeff[(1, 2)]
+
+    # 第 1 步：E01 对 s1 首一：s1² + q1(s0) s1 + q0(s0) = 0
+    # E01 = s0² + s1² + a01 s0 s1 + b0_01 s0 + b1_01 s1 + c01
+    #     = s0² + (a01 s0 + b1_01) s1 + (s0² + b0_01 s0 + c01)
+    q1 = np.array([c01["bj"], c01["a"]], dtype=np.float64)
+    q0 = np.array([c01["c"], c01["bi"], 1.0], dtype=np.float64)
+
+    # 第 2 步：E02 − E12 = D·s2 + N = 0
+    # N = (s0² − s1²) + b0_02 s0 − b1_12 s1 + (c02 − c12)
+    # 用 s1² = −q1 s1 − q0 换成 (N0 + N1·s1)
+    n0 = _upoly_add(
+        np.array([0.0, 0.0, 1.0]), np.array([c02["c"] - c12["c"], c02["bi"]], dtype=np.float64)
+    )
+    n0 = _upoly_add(n0, q0)
+    n1 = _upoly_sub(q1, np.array([c12["bi"]], dtype=np.float64))
+    n_pair = (n0, n1)
+    # D = (a02 s0 + b2_02) − (a12 s1 + b2_12)
+    d_pair = (
+        np.array([c02["bj"] - c12["bj"], c02["a"]], dtype=np.float64),
+        np.array([-c12["a"]], dtype=np.float64),
+    )
+    # E02 = s2² + L s2 + Q，其中 L=a02 s0 + b2_02，Q=s0² + b0_02 s0 + c02
+    l_pair = (np.array([c02["bj"], c02["a"]], dtype=np.float64), np.zeros(1))
+    q_pair = (np.array([c02["c"], c02["bi"], 1.0], dtype=np.float64), np.zeros(1))
+
+    # 第 3 步：s2 = −N/D 代入 E02，乘 D²：N² − L N D + Q D² ≡ A(s0) s1 + B(s0) (mod E01)
+    nn = _pair_mul(n_pair, n_pair, q1, q0)
+    nd = _pair_mul(n_pair, d_pair, q1, q0)
+    lnd = _pair_mul(l_pair, nd, q1, q0)
+    dd_pair = _pair_mul(d_pair, d_pair, q1, q0)
+    qdd = _pair_mul(q_pair, dd_pair, q1, q0)
+    p_pair = (
+        _upoly_sub(_upoly_add(nn[0], qdd[0]), lnd[0]),
+        _upoly_sub(_upoly_add(nn[1], qdd[1]), lnd[1]),
+    )
+    a_poly, b_poly = p_pair[1], p_pair[0]
+
+    # 第 4 步：结式 B² − q1 A B + q0 A² = 0（只含 s0）
+    res_poly = _upoly_add(
+        _upoly_sub(_upoly_mul(b_poly, b_poly), _upoly_mul(q1, _upoly_mul(a_poly, b_poly))),
+        _upoly_mul(q0, _upoly_mul(a_poly, a_poly)),
+    )
+    max_c = float(np.max(np.abs(res_poly))) if res_poly.size else 0.0
+    if not np.isfinite(max_c) or max_c < 1e-30:
+        return []
+    # 去掉高次端的零系数（退化配置下首项可能数值为 0）
+    while res_poly.size > 1 and abs(res_poly[-1]) < 1e-12 * max_c:
+        res_poly = res_poly[:-1]
+    if res_poly.size < 2:
+        return []
+    roots = np.roots(res_poly[::-1])
+
+    def residuals(s: np.ndarray) -> np.ndarray:
+        out = np.empty(3, dtype=np.float64)
+        for row, ((i, j), c) in enumerate(coeff.items()):
+            out[row] = (
+                s[i] ** 2
+                + s[j] ** 2
+                + c["a"] * s[i] * s[j]
+                + c["bi"] * s[i]
+                + c["bj"] * s[j]
+                + c["c"]
+            )
+        return out
+
+    solutions: list[tuple[np.ndarray, np.ndarray]] = []
+    for root in roots:
+        if abs(root.imag) > 1e-6 * max(1.0, abs(root.real)):
+            continue
+        s0 = float(root.real)
+        av = _upoly_eval(a_poly, s0)
+        bv = _upoly_eval(b_poly, s0)
+        if abs(av) < 1e-10 * max(1.0, max_c):
+            continue
+        s1 = -bv / av
+        nv = _upoly_eval(n0, s0) + _upoly_eval(n1, s0) * s1
+        dv = _upoly_eval(d_pair[0], s0) + _upoly_eval(d_pair[1], s0) * s1
+        if abs(dv) < 1e-12:
+            continue
+        s2 = -nv / dv
+        s = np.array([s0, s1, s2], dtype=np.float64)
+        if not np.all(np.isfinite(s)) or np.any(s <= 0.0):
+            continue
+        # 回代验证 + 3 步 Newton 精化（把 ~1e-8 的求根误差压到机器精度）
+        r0 = residuals(s)
+        if float(np.linalg.norm(r0)) > 1e-3 * max(1.0, float(np.linalg.norm(s)) ** 2):
+            continue
+        for _ in range(4):
+            jac = np.zeros((3, 3), dtype=np.float64)
+            for row, ((i, j), c) in enumerate(coeff.items()):
+                jac[row, i] = 2.0 * s[i] + c["a"] * s[j] + c["bi"]
+                jac[row, j] = 2.0 * s[j] + c["a"] * s[i] + c["bj"]
+            try:
+                step = np.linalg.solve(jac, -residuals(s))
+            except np.linalg.LinAlgError:
+                break
+            s = s + step
+            if float(np.linalg.norm(step)) < 1e-14 * max(1.0, float(np.linalg.norm(s))):
+                break
+        if not np.all(np.isfinite(s)) or np.any(s <= 0.0):
+            continue
+        if float(np.linalg.norm(residuals(s))) > 1e-8 * max(1.0, float(np.linalg.norm(s)) ** 2):
+            continue
+        if any(
+            float(np.linalg.norm(s - prev_s)) < 1e-6 * max(1.0, float(np.linalg.norm(s)))
+            for prev_s, _prev_pose in solutions
+        ):
+            continue
+
+        # 相机系三点（仍在缩放坐标下）与三点刚体对齐；三点无噪声时这是精确解
+        cam_pts = os_ + s[:, None] * d
+        pose = _triangle_pose(ps, cam_pts)
+        if pose is None:
+            continue
+        rot, tvec_scaled = pose
+        tvec = tvec_scaled * scale
+        # 验证对齐残差与正深度（数值上防退化根混入）
+        align = ps @ rot.T + tvec_scaled
+        if float(np.max(np.linalg.norm(align - cam_pts, axis=1))) > 1e-6 * max(
+            1.0, float(np.linalg.norm(ps))
+        ):
+            continue
+        if any(
+            float(np.linalg.norm(rot - prev_rot)) < 1e-6
+            and float(np.linalg.norm(tvec - prev_t)) < 1e-6 * max(1.0, scale)
+            for prev_rot, prev_t in solutions
+        ):
+            continue
+        solutions.append((rot, tvec))
+    return solutions
+
+
+def _ray_point_errors(
+    rot: np.ndarray,
+    tvec: np.ndarray,
+    points3d: np.ndarray,
+    origins: np.ndarray,
+    directions: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """广义相机下每个点的重投影残差：点到观测射线的垂距与沿射线深度。
+
+    ``q = R X + t`` 应在射线 ``o + s d`` 上：``v = q − o``，``s = v·d``，
+    垂距是 ``‖v − s d‖``。深度 ``s`` 用于要求点在射线前方（s > 0）。
+    """
+    q = points3d @ rot.T + tvec
+    v = q - origins
+    depth = np.einsum("ij,ij->i", v, directions)
+    perp = v - depth[:, None] * directions
+    return np.linalg.norm(perp, axis=1), depth
+
+
+def gpnp_refine(
+    points3d: np.ndarray,
+    origins: np.ndarray,
+    directions: np.ndarray,
+    rot: np.ndarray,
+    tvec: np.ndarray,
+    iters: int = 30,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """广义相机 PnP 的 LM 精化：最小化所有点到各自观测射线的垂距平方和。
+
+    参数化与 ``pnp_refine`` 一致：``R = exp([θ]×)``，``t`` 加性更新；
+    残差取三维向量 ``e_i = (I − d_i d_iᵀ)(R X_i + t − o_i)``（垂直于射线，
+    只有两个独立分量）。用数值 Jacobian 通用 LM，点数上百时仍是毫秒级。
+
+    Returns:
+        ``(R, t, rms)``，rms 是内点上垂距的均方根。
+    """
+    x = np.asarray(points3d, dtype=np.float64).reshape(-1, 3)
+    o = np.asarray(origins, dtype=np.float64).reshape(-1, 3)
+    d = np.asarray(directions, dtype=np.float64).reshape(-1, 3)
+    dn = np.linalg.norm(d, axis=1, keepdims=True)
+    d = d / np.maximum(dn, 1e-12)
+    if not (x.shape[0] == o.shape[0] == d.shape[0]):
+        raise ValueError("points3d / origins / directions 数量不一致")
+    proj = np.eye(3)[None, :, :] - d[:, :, None] * d[:, None, :]   # 每点 (I − ddᵀ)
+
+    def residuals(params: np.ndarray) -> np.ndarray:
+        rmat = rodrigues(params[:3])
+        q = x @ rmat.T + params[3:6] - o
+        return np.einsum("nij,nj->ni", proj, q).ravel()
+
+    params = _levenberg_marquardt(
+        residuals,
+        np.concatenate([rot_to_rvec(rot), np.asarray(tvec, dtype=np.float64).reshape(3)]),
+        iters=iters,
+    )
+    rot_out = rodrigues(params[:3])
+    t_out = params[3:6].copy()
+    e = residuals(params).reshape(-1, 3)
+    rms = float(np.sqrt(np.mean(np.sum(e * e, axis=1))))
+    return rot_out, t_out, rms
+
+
+def gpnp_ransac(
+    points3d: np.ndarray,
+    origins: np.ndarray,
+    directions: np.ndarray,
+    threshold: float = 0.05,
+    max_iters: int = 1000,
+    confidence: float = 0.999,
+    seed: int = 0,
+    min_inliers: int = 4,
+    refine: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """广义相机 PnP 的 RANSAC：3 点 gP3P 采样 + 垂距内点判据 + LM 精化。
+
+    每个对应是 (世界点 ``X_i``, 射线 ``o_i + s_i d_i``)，不要求所有射线共点。
+    内点判据是**点到射线的垂距 < threshold**（与场景同单位）且沿射线深度为正。
+    采样大小为 3，迭代次数按 ``w³`` 自适应。
+
+    Returns:
+        ``(R, t, inlier_mask, rms)``；找不到 ≥ min_inliers 的模型时返回零掩码与 inf。
+    """
+    x = np.asarray(points3d, dtype=np.float64).reshape(-1, 3)
+    o = np.asarray(origins, dtype=np.float64).reshape(-1, 3)
+    d = np.asarray(directions, dtype=np.float64).reshape(-1, 3)
+    if x.shape[0] != o.shape[0] or x.shape[0] != d.shape[0]:
+        raise ValueError("points3d / origins / directions 数量不一致")
+    if threshold <= 0.0:
+        raise ValueError("threshold 必须为正")
+    if max_iters < 1 or min_inliers < 3:
+        raise ValueError("max_iters 至少 1，min_inliers 至少 3")
+    dn = np.linalg.norm(d, axis=1, keepdims=True)
+    if np.any(dn < 1e-12):
+        raise ValueError("射线方向不能为零向量")
+    d = d / dn
+    n = x.shape[0]
+    if n < max(3, min_inliers):
+        raise ValueError("gP3P RANSAC 至少需要 max(3, min_inliers) 个对应")
+
+    rng = np.random.default_rng(seed)
+    best_mask = np.zeros(n, dtype=bool)
+    best_count = 0
+    best_pose: tuple[np.ndarray, np.ndarray] | None = None
+
+    iters = max_iters
+    i = 0
+    while i < iters and i < max_iters:
+        idx = rng.choice(n, size=3, replace=False)
+        try:
+            poses = gp3p(x[idx], o[idx], d[idx])
+        except ValueError:                       # 三点共线/重合等退化配置
+            poses = []
+        i += 1
+        for rot, tvec in poses:
+            err, depth = _ray_point_errors(rot, tvec, x, o, d)
+            mask = (err < threshold) & (depth > 0.0)
+            count = int(mask.sum())
+            if count > best_count:
+                best_count, best_mask, best_pose = count, mask, (rot, tvec)
+                iters = _adaptive_iters(
+                    count / n, sample_size=3, confidence=confidence, limit=max_iters
+                )
+
+    if best_pose is None or best_count < min_inliers:
+        return np.eye(3), np.zeros(3), np.zeros(n, dtype=bool), float("inf")
+
+    rot, tvec = best_pose
+    if refine:
+        rot, tvec, _rms = gpnp_refine(x[best_mask], o[best_mask], d[best_mask], rot, tvec)
+    err, depth = _ray_point_errors(rot, tvec, x, o, d)
+    mask = (err < threshold) & (depth > 0.0)
+    # 内点集变了 → 用新内点再精化一次，让位姿与内点判据自洽
+    if refine and mask.sum() >= min_inliers and not np.array_equal(mask, best_mask):
+        rot, tvec, _rms = gpnp_refine(x[mask], o[mask], d[mask], rot, tvec)
+        err, depth = _ray_point_errors(rot, tvec, x, o, d)
+        mask = (err < threshold) & (depth > 0.0)
+    if not mask.any():
+        return rot, tvec, mask, float("inf")
+    rms = float(np.sqrt(np.mean(err[mask] ** 2)))
+    return rot, tvec, mask, rms

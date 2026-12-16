@@ -13,7 +13,7 @@
 * 6 点 DLT ``w⁶ = 7.3e-4`` → 9.5e3 次
 * 3 点 P3P ``w³ = 0.343`` → 19 次
 
-六节内容：
+七节内容：
 
 1. 5 点法 —— 单次求解的精度（无噪声要打到机器精度，否则说明消元写错了）
 2. 采样成本 —— 解析公式与实际耗时/成功率的对照
@@ -21,6 +21,7 @@
 4. P3P vs 6 点 DLT —— 外点率扫描，找出两者的交叉点
 5. 5 点法在低内点率两视图恢复里的收益
 6. EPnP —— 4 点起、O(n) 的 PnP：用全部点平均噪声，而不是继续压采样点数
+7. 广义相机 gP3P —— 射线原点可以不同（多相机 rig），3 点解位姿与 RANSAC
 
 第 3 节最值得看：它展示了"最小配置"的另一面代价——解不唯一。最小配置
 求解器从来不是单独用的，它必须配一个 RANSAC，这是方法本身的性质，不是
@@ -55,6 +56,8 @@ from algobox.vision.minimal_solvers import (
     bearings_from_pixels,
     epnp,
     essential_5point,
+    gp3p,
+    gpnp_ransac,
     normalize_observations,
     p3p,
     ransac_essential_5point,
@@ -437,14 +440,132 @@ def section_epnp() -> None:
     print("    内点够多时用全部点平均噪声（4 点→200 点误差降 10 倍），且对退化更宽容")
 
 
+def _ray_perp_error(
+    rot: np.ndarray,
+    tvec: np.ndarray,
+    points: np.ndarray,
+    origins: np.ndarray,
+    directions: np.ndarray,
+) -> np.ndarray:
+    """点到观测射线 ``o + s d`` 的垂距（广义相机下的几何残差）。"""
+    q = points @ rot.T + tvec
+    v = q - origins
+    depth = np.einsum("ij,ij->i", v, directions)
+    perp = v - depth[:, None] * directions
+    return np.linalg.norm(perp, axis=1)
+
+
+def section_gp3p() -> None:
+    """⑦ 广义相机 P3P：射线原点不同时，中心相机假设直接失效。"""
+    _header("【七】广义相机 gP3P：3 条非共点射线也能解位姿，最多 8 组解")
+
+    # 一个 3 相机 rig：三台相机在 rig 系下原点各不相同（非共点）
+    cam_origins = np.array([[0.0, 0.0, 0.0], [0.55, 0.05, 0.0], [0.05, 0.45, 0.15]])
+    points = np.array(
+        [[-0.4, 0.2, 2.0], [0.5, -0.1, 2.4], [0.1, 0.35, 2.9], [0.55, 0.15, 2.6]]
+    )
+    rot_gt = rodrigues(np.array([0.15, -0.10, 0.25]))
+    t_gt = np.array([0.2, -0.1, 0.6])
+    cam_of = np.array([0, 1, 2, 1])
+    ray_o = cam_origins[cam_of]
+    q_gt = points @ rot_gt.T + t_gt
+    dirs = q_gt - ray_o
+    dirs = dirs / np.linalg.norm(dirs, axis=1, keepdims=True)
+
+    print("模型：R X_i + t = o_i + s_i d_i（每条观测有自己的射线原点 o_i）")
+    print("普通 P3P 是 o_i 全为 0 的特例；下面 3 个点分别由 3 台不同的相机看到。")
+
+    sols = gp3p(points[:3], ray_o[:3], dirs[:3])
+    print(f"\n3 条广义射线 → {len(sols)} 组候选位姿（三个二次方程最多 8 组解）")
+    print(f"{'候选':>4} {'旋转误差/°':>14} {'平移误差':>14} {'第 4 条射线垂距':>18}")
+    best_err = np.inf
+    best_idx = 0
+    for idx, (rot, tvec) in enumerate(sols):
+        e4 = float(_ray_perp_error(rot, tvec, points[3:4], ray_o[3:4], dirs[3:4])[0])
+        print(
+            f"{idx:>4} {_num(rotation_angle_deg(rot_gt, rot), 14)} "
+            f"{_num(float(np.linalg.norm(tvec - t_gt)), 14)} {_num(e4, 18)}"
+        )
+        if e4 < best_err:
+            best_err, best_idx = e4, idx
+    print(f"  第 4 条射线一打分，只剩候选 {best_idx}（垂距 {best_err:.2e}，其余差 1e-1 量级）。")
+
+    central = p3p(points[:3], dirs[:3])
+    central_errs = [
+        float(np.max(_ray_perp_error(rot, tvec, points[:3], ray_o[:3], dirs[:3])))
+        for rot, tvec in central
+    ]
+    print(
+        "\n把 3 条射线当成从同一点（原点 0）出发、直接套普通 P3P: "
+        f"{len(central)} 组候选，最好的也对真实射线差 {min(central_errs) if central_errs else float('nan'):.3f} 单位。"
+    )
+    print("  ↑ 非共点射线没有共同的光心，中心模型根本不存在精确解；")
+    print("    gP3P 把每条射线的 o_i 都放进方程，3 条垂距是 1e-16。")
+
+    # RANSAC：4 台相机的 rig，80 个点，0.2° 方向噪声 + 不同比例外点
+    print("\nRANSAC：80 个点（4 相机 rig），0.2° 方向噪声 + 随机外点；阈值 = 0.10（场景长度单位）")
+    print(f"{'外点率':>6} | {'旋转误差/°':>10} {'平移误差':>10} {'内点':>5} {'垂距 RMS':>10} {'耗时/ms':>9}")
+    print("-" * 66)
+    rng = np.random.default_rng(7)
+    pts_rs = np.column_stack(
+        [
+            rng.uniform(-1.4, 1.4, 80),
+            rng.uniform(-0.9, 0.9, 80),
+            rng.uniform(1.8, 6.0, 80),
+        ]
+    )
+    rot2 = rodrigues(np.array([0.12, -0.08, 0.15]))
+    t2 = np.array([0.15, 0.05, 0.45])
+    cam_o = np.array([[0.0, 0.0, 0.0], [0.55, 0.05, 0.0], [0.05, 0.45, 0.15], [0.0, 0.1, 0.5]])
+    orig = cam_o[rng.integers(0, cam_o.shape[0], 80)]
+    q2 = pts_rs @ rot2.T + t2
+    v2 = q2 - orig
+    d2 = v2 / np.linalg.norm(v2, axis=1, keepdims=True)
+    # 每条方向加 0.2° 的随机小扰动（切向高斯）
+    tangent = rng.normal(size=d2.shape)
+    tangent -= np.sum(tangent * d2, axis=1, keepdims=True) * d2
+    tangent /= np.linalg.norm(tangent, axis=1, keepdims=True)
+    theta = np.radians(0.2) * rng.normal(size=80)
+    d2 = d2 * np.cos(theta)[:, None] + tangent * np.sin(theta)[:, None]
+    d2 /= np.linalg.norm(d2, axis=1, keepdims=True)
+
+    for ratio in (0.0, 0.2, 0.3, 0.4, 0.5, 0.6):
+        rng_out = np.random.default_rng(int(100 * ratio) + 5)
+        d_bad = d2.copy()
+        o_bad = orig.copy()
+        n_out = int(round(ratio * 80))
+        if n_out:
+            idx = rng_out.choice(80, size=n_out, replace=False)
+            d_bad[idx] = rng_out.normal(size=(n_out, 3))
+            d_bad[idx] /= np.linalg.norm(d_bad[idx], axis=1, keepdims=True)
+            o_bad[idx] = rng_out.normal(0.0, 0.6, size=(n_out, 3))
+        t0 = time.perf_counter()
+        rot, tvec, mask, rms = gpnp_ransac(
+            pts_rs, o_bad, d_bad, threshold=0.10, max_iters=3000, seed=3
+        )
+        dt = (time.perf_counter() - t0) * 1000.0
+        print(
+            f"{ratio * 100:>5.0f}% | {rotation_angle_deg(rot2, rot):>10.3f} "
+            f"{float(np.linalg.norm(tvec - t2)):>10.4f} {int(mask.sum()):>5} "
+            f"{rms:>10.4f} {dt:>8.0f}"
+        )
+    print("\n读法：")
+    print("  · 3 点采样（w³）+ 3 点 gP3P 消元（≤8 次多项式求根），外点 60% 仍能收敛")
+    print("  · 每条观测带自己的原点 o_i，因此 3 个点就足以定出尺度：这是广义相机")
+    print("    相对中心相机多出来的几何信息（中心相机从 3 条方向定不了基线长度）")
+    print("  · 非共点射线下中心模型（把 o_i 当 0）给出的位姿对真实射线差 0.5 量级，")
+    print("    不能靠'先当普通 P3P 再精化'补救，必须换模型")
+
+
 def main() -> None:
-    print("项目六：最小配置求解器（5 点法 / P3P / EPnP）——采样点数与全点平均的两条路")
+    print("项目六：最小配置求解器（5 点法 / P3P / EPnP / gP3P）——采样点数与全点平均的两条路")
     section_five_point()
     section_sampling_cost()
     section_p3p_ambiguity()
     section_p3p_vs_dlt()
     section_five_point_ransac()
     section_epnp()
+    section_gp3p()
     print("\n" + "=" * TITLE_WIDTH)
     print("结论：最小配置求解器买的不是精度，是低内点率下的**可行性**。")
     print("      代价是单次求解贵 1~2 个数量级，且解不唯一、必须配 RANSAC。")

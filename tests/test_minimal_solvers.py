@@ -9,6 +9,8 @@
   一模一样（都是几十个候选里挑一个），只有这个量级差能区分。
 * P3P：三点三角形是刚体，无噪声时恢复的旋转必须是**精确**的（1e-7 度）。
   这里不能容忍 1e-3 度的误差——那说明多项式系数或基构造有常数项的偏差。
+* gP3P（广义相机）：同样要求无噪声精确复原；另加两条结构判据——原点全为 0 时
+  必须与 ``p3p`` 解集一致，且每个候选对 3 条射线的垂距都是机器精度、深度为正。
 
 运行：``python -m unittest tests.test_minimal_solvers -v``
 """
@@ -27,6 +29,9 @@ from algobox.vision.geometry import (
 from algobox.vision.minimal_solvers import (
     bearings_from_pixels,
     essential_5point,
+    gp3p,
+    gpnp_ransac,
+    gpnp_refine,
     normalize_observations,
     p3p,
     ransac_essential_5point,
@@ -389,6 +394,237 @@ class TestPnpRansacSolverSwitch(unittest.TestCase):
     def test_too_few_points_raise(self) -> None:
         with self.assertRaises(ValueError):
             pnp_ransac(np.zeros((4, 3)), np.zeros((4, 2)), K_TEST, solver="p3p")
+
+
+class TestGP3P(unittest.TestCase):
+    """广义相机 P3P：射线原点可以不同（多相机 rig / 非共点相机）。"""
+
+    def _scene(self):
+        """固定配置：3 个相机位姿各异的 rig + 3 个世界点 + 第 4 点。"""
+        origins = np.array([[0.0, 0.0, 0.0], [0.55, 0.05, 0.0], [0.05, 0.45, 0.15]])
+        points = np.array(
+            [[-0.4, 0.2, 2.0], [0.5, -0.1, 2.4], [0.1, 0.35, 2.9], [0.55, 0.15, 2.6]]
+        )
+        rot = rodrigues(np.array([0.15, -0.10, 0.25]))
+        tvec = np.array([0.2, -0.1, 0.6])
+        cam_of = np.array([0, 1, 2, 1])
+        ray_o = origins[cam_of]
+        q = points @ rot.T + tvec
+        dirs = q - ray_o
+        dirs = dirs / np.linalg.norm(dirs, axis=1, keepdims=True)
+        return {
+            "origins": ray_o,
+            "points": points,
+            "R": rot,
+            "t": tvec,
+            "directions": dirs,
+        }
+
+    def test_exact_pose(self) -> None:
+        """无噪声广义相机 3 点：候选里必须有一个精确复原位姿。"""
+        sc = self._scene()
+        sols = gp3p(sc["points"][:3], sc["origins"][:3], sc["directions"][:3])
+        self.assertGreaterEqual(len(sols), 1)
+        self.assertLessEqual(len(sols), 8)
+        best_rot = min(_rotation_angle_deg(sc["R"], r) for r, _t in sols)
+        self.assertLess(best_rot, 1e-6, f"旋转误差 {best_rot:.2e}°")
+        best_t = min(float(np.linalg.norm(t - sc["t"])) for _r, t in sols)
+        self.assertLess(best_t, 1e-6)
+        for rot, _t in sols:
+            self.assertAlmostEqual(float(np.linalg.det(rot)), 1.0, places=10)
+            np.testing.assert_allclose(rot @ rot.T, np.eye(3), atol=1e-10)
+
+    def test_every_candidate_fits_rays_with_positive_depth(self) -> None:
+        """每个候选都必须让 3 条射线各自在某正深度处穿过 R X + t。"""
+        sc = self._scene()
+        sols = gp3p(sc["points"][:3], sc["origins"][:3], sc["directions"][:3])
+        self.assertGreaterEqual(len(sols), 2, "这个配置应该有多个候选（歧义）")
+        for rot, tvec in sols:
+            q = sc["points"][:3] @ rot.T + tvec
+            v = q - sc["origins"][:3]
+            depth = np.einsum("ij,ij->i", v, sc["directions"][:3])
+            perp = v - depth[:, None] * sc["directions"][:3]
+            self.assertTrue(np.all(depth > 0.0))
+            self.assertLess(float(np.max(np.linalg.norm(perp, axis=1))), 1e-6)
+
+    def test_fourth_point_disambiguates(self) -> None:
+        """第 4 条射线一对，只有一个候选的垂距是机器精度级别。"""
+        sc = self._scene()
+        sols = gp3p(sc["points"][:3], sc["origins"][:3], sc["directions"][:3])
+        errs = []
+        for rot, tvec in sols:
+            q = sc["points"][3] @ rot.T + tvec
+            v = q - sc["origins"][3]
+            depth = float(v @ sc["directions"][3])
+            errs.append(float(np.linalg.norm(v - depth * sc["directions"][3])))
+        errs.sort()
+        self.assertLess(errs[0], 1e-9)
+        self.assertGreater(errs[1], 1e-2, "第 4 点没有区分开候选")
+
+    def test_central_origins_match_p3p(self) -> None:
+        """所有射线原点为 0 时必须退化为普通 P3P：相同的解集。"""
+        view = _two_view(seed=0)
+        pts = view["X"][:3]
+        bearings = bearings_from_pixels(view["uv1"][:3], K_TEST)
+        pos_p3p = p3p(pts, bearings)
+        pos_gp = gp3p(pts, np.zeros((3, 3)), bearings)
+        self.assertEqual(len(pos_p3p), len(pos_gp))
+        self.assertGreaterEqual(len(pos_gp), 1)
+        for rot, tvec in pos_gp:
+            ok = any(
+                _rotation_angle_deg(rot, r) < 1e-6
+                and float(np.linalg.norm(tvec - t)) < 1e-6
+                for r, t in pos_p3p
+            )
+            self.assertTrue(ok, "gP3P 在原点为 0 时与 p3p 解不一致")
+
+    def test_scale_equivariance(self) -> None:
+        """把世界点与射线原点同乘 s：旋转不变，平移乘 s，解数不变。"""
+        sc = self._scene()
+        k = 2.5
+        sols = gp3p(sc["points"][:3], sc["origins"][:3], sc["directions"][:3])
+        scaled = gp3p(sc["points"][:3] * k, sc["origins"][:3] * k, sc["directions"][:3])
+        self.assertEqual(len(sols), len(scaled))
+        for rot, tvec in sols:
+            ok = any(
+                _rotation_angle_deg(rot, r) < 1e-6
+                and float(np.linalg.norm(tvec * k - t)) < 1e-6
+                for r, t in scaled
+            )
+            self.assertTrue(ok)
+
+    def test_degenerate_inputs_raise(self) -> None:
+        """共线/重合世界点、零射线方向、非有限值、形状不对都应抛 ValueError。"""
+        pts = np.array([[0.0, 0.0, 2.0], [0.3, 0.0, 2.0], [0.6, 0.0, 2.0]])
+        o = np.zeros((3, 3))
+        d = np.array([[0.0, 0.0, 1.0], [0.1, 0.0, 1.0], [0.2, 0.0, 1.0]])
+        with self.assertRaises(ValueError):
+            gp3p(pts, o, d)
+        with self.assertRaises(ValueError):
+            gp3p(np.tile(np.array([[0.1, 0.2, 2.0]]), (3, 1)), o, d)
+        with self.assertRaises(ValueError):
+            gp3p(pts, o, np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 1.0], [0.2, 0.0, 1.0]]))
+        bad = pts.copy()
+        bad[0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            gp3p(bad, o, d)
+        with self.assertRaises(ValueError):
+            gp3p(np.zeros((2, 3)), np.zeros((2, 3)), np.zeros((2, 3)))
+
+
+class TestGPnPRansac(unittest.TestCase):
+    """``gpnp_refine`` / ``gpnp_ransac``：广义相机多视位姿的 LM 与 RANSAC。"""
+
+    def _data(self, n: int = 60, noise_deg: float = 0.2, seed: int = 7, outlier_ratio: float = 0.0):
+        rng = np.random.default_rng(seed)
+        cam_o = np.array(
+            [[0.0, 0.0, 0.0], [0.55, 0.05, 0.0], [0.05, 0.45, 0.15], [0.0, 0.1, 0.5]]
+        )
+        pts = np.column_stack(
+            [
+                rng.uniform(-1.4, 1.4, n),
+                rng.uniform(-0.9, 0.9, n),
+                rng.uniform(1.8, 6.0, n),
+            ]
+        )
+        rot = project_to_so3(rodrigues(np.array([0.12, -0.08, 0.15])))
+        tvec = np.array([0.15, 0.05, 0.45])
+        origins = cam_o[rng.integers(0, cam_o.shape[0], n)]
+        q = pts @ rot.T + tvec
+        v = q - origins
+        dist = np.linalg.norm(v, axis=1)
+        dirs = v / dist[:, None]
+        if noise_deg > 0.0:
+            ang = np.radians(noise_deg)
+            rand = rng.normal(size=dirs.shape)
+            rand -= np.sum(rand * dirs, axis=1, keepdims=True) * dirs
+            rand /= np.linalg.norm(rand, axis=1, keepdims=True)
+            theta = ang * rng.normal(size=n)
+            dirs = dirs * np.cos(theta)[:, None] + rand * np.sin(theta)[:, None]
+            dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        out_idx = np.array([], dtype=np.intp)
+        if outlier_ratio > 0.0:
+            n_out = int(round(outlier_ratio * n))
+            out_idx = rng.choice(n, size=n_out, replace=False)
+            dirs[out_idx] = rng.normal(size=(n_out, 3))
+            dirs[out_idx] /= np.linalg.norm(dirs[out_idx], axis=1, keepdims=True)
+            origins[out_idx] = rng.normal(0.0, 0.6, size=(n_out, 3))
+        return pts, origins, dirs, rot, tvec, out_idx
+
+    def test_refine_improves_noisy_pose(self) -> None:
+        """给一个被扰动的初值，LM 精化应显著降低垂距残差并拉近真值。"""
+        pts, origins, dirs, rot_gt, t_gt, _ = self._data(n=40, noise_deg=0.25, seed=3)
+        rng = np.random.default_rng(0)
+        rot0 = project_to_so3(rodrigues(rng.normal(0.0, 0.04, size=3)) @ rot_gt)
+        t0 = t_gt + np.array([0.06, -0.05, 0.08])
+
+        def rms_of(rot: np.ndarray, tvec: np.ndarray) -> float:
+            q = pts @ rot.T + tvec
+            v = q - origins
+            depth = np.einsum("ij,ij->i", v, dirs)
+            perp = v - depth[:, None] * dirs
+            return float(np.sqrt(np.mean(np.sum(perp * perp, axis=1))))
+
+        rms_before = rms_of(rot0, t0)
+        rot, tvec, rms_after = gpnp_refine(pts, origins, dirs, rot0, t0)
+        self.assertLess(rms_after, 0.4 * rms_before)
+        self.assertAlmostEqual(rms_after, rms_of(rot, tvec), places=10)
+        self.assertLess(_rotation_angle_deg(rot_gt, rot), _rotation_angle_deg(rot_gt, rot0))
+        self.assertLess(float(np.linalg.norm(tvec - t_gt)), float(np.linalg.norm(t0 - t_gt)))
+
+    def test_ransac_with_outliers(self) -> None:
+        """30% 外点 + 0.2° 噪声：3 点 gP3P 采样应收敛并标出外点。"""
+        pts, origins, dirs, rot_gt, t_gt, out_idx = self._data(
+            n=60, noise_deg=0.2, seed=7, outlier_ratio=0.3
+        )
+        rot, tvec, mask, rms = gpnp_ransac(
+            pts, origins, dirs, threshold=0.10, max_iters=1000, seed=3
+        )
+        self.assertLess(_rotation_angle_deg(rot_gt, rot), 0.5)
+        self.assertLess(float(np.linalg.norm(tvec - t_gt)), 0.05)
+        self.assertGreaterEqual(int(mask.sum()), 35)
+        self.assertEqual(int(mask[out_idx].sum()), 0)
+        self.assertLess(rms, 0.05)
+
+    def test_ransac_clean_data(self) -> None:
+        pts, origins, dirs, rot_gt, t_gt, _ = self._data(n=30, noise_deg=0.2, seed=5)
+        rot, tvec, mask, rms = gpnp_ransac(pts, origins, dirs, threshold=0.10, seed=1)
+        self.assertLess(_rotation_angle_deg(rot_gt, rot), 0.4)
+        self.assertLess(float(np.linalg.norm(tvec - t_gt)), 0.05)
+        self.assertGreaterEqual(int(mask.sum()), 28)
+        self.assertLess(rms, 0.05)
+
+    def test_invalid_arguments_raise(self) -> None:
+        pts, origins, dirs, rot, tvec, _ = self._data(n=10, noise_deg=0.0)
+        with self.assertRaises(ValueError):
+            gpnp_ransac(pts, origins[:-1], dirs, threshold=0.1)
+        with self.assertRaises(ValueError):
+            gpnp_ransac(pts, origins, dirs, threshold=0.0)
+        with self.assertRaises(ValueError):
+            gpnp_ransac(pts, origins, dirs, min_inliers=2)
+        with self.assertRaises(ValueError):
+            gpnp_ransac(pts[:2], origins[:2], dirs[:2])
+        bad = dirs.copy()
+        bad[0] = 0.0
+        with self.assertRaises(ValueError):
+            gpnp_ransac(pts, origins, bad)
+        with self.assertRaises(ValueError):
+            gpnp_refine(pts, origins[:-1], dirs, rot, tvec)
+
+    def test_no_model_returns_empty_mask(self) -> None:
+        """完全随机的射线配上极小阈值：不应抛错，返回零掩码与 inf。"""
+        rng = np.random.default_rng(13)
+        pts = rng.uniform(-1.0, 1.0, size=(12, 3))
+        origins = np.zeros((12, 3))
+        dirs = rng.normal(size=(12, 3))
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        rot, tvec, mask, rms = gpnp_ransac(
+            pts, origins, dirs, threshold=1e-9, max_iters=5, seed=0
+        )
+        self.assertFalse(bool(mask.any()))
+        self.assertEqual(float(rms), float("inf"))
+        self.assertEqual(rot.shape, (3, 3))
+        self.assertEqual(tvec.shape, (3,))
 
 
 class TestSamplingFormula(unittest.TestCase):
