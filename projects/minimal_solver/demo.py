@@ -13,7 +13,7 @@
 * 6 点 DLT ``w⁶ = 7.3e-4`` → 9.5e3 次
 * 3 点 P3P ``w³ = 0.343`` → 19 次
 
-七节内容：
+八节内容：
 
 1. 5 点法 —— 单次求解的精度（无噪声要打到机器精度，否则说明消元写错了）
 2. 采样成本 —— 解析公式与实际耗时/成功率的对照
@@ -22,6 +22,7 @@
 5. 5 点法在低内点率两视图恢复里的收益
 6. EPnP —— 4 点起、O(n) 的 PnP：用全部点平均噪声，而不是继续压采样点数
 7. 广义相机 gP3P —— 射线原点可以不同（多相机 rig），3 点解位姿与 RANSAC
+8. 已知旋转轴的 2 点 PnP —— 有重力/旋转轴先验时位姿只剩 4 自由度，2 点即最小配置
 
 第 3 节最值得看：它展示了"最小配置"的另一面代价——解不唯一。最小配置
 求解器从来不是单独用的，它必须配一个 RANSAC，这是方法本身的性质，不是
@@ -60,6 +61,8 @@ from algobox.vision.minimal_solvers import (
     gpnp_ransac,
     normalize_observations,
     p3p,
+    pnp_known_axis,
+    pnp_known_axis_ransac,
     ransac_essential_5point,
 )
 from projects.pose_estimate.scene import (
@@ -253,7 +256,7 @@ def section_p3p_ambiguity() -> None:
     print(f"\n第 4 个点一投，只剩候选 {best_idx}（重投影 {best_err:.1e} px），其余差 1e1~1e2 px。")
     print("  ↑ 这就是最小配置求解器**必须**配 RANSAC 的原因：")
     print("    它不返回唯一解，只返回一个解集；判别只能靠'更多点'或'另一份数据'。")
-    print("    P3P 论文里把这叫 ambiguous case，Banno 2021 的工作专门研究怎么消歧。")
+    print("    P3P 论文里把这叫 ambiguous case；有先验时（重力 / 旋转轴）可以解析消歧，见第 8 节。")
 
 
 def section_p3p_vs_dlt() -> None:
@@ -557,8 +560,198 @@ def section_gp3p() -> None:
     print("    不能靠'先当普通 P3P 再精化'补救，必须换模型")
 
 
+WORLD_UP = np.array([0.0, 1.0, 0.0])
+
+
+def _axis_scene(
+    n: int = 60,
+    noise_deg: float = 0.25,
+    seed: int = 0,
+    outlier_ratio: float = 0.0,
+    prior_tilt_deg: float = 0.0,
+) -> dict:
+    """重力先验场景：先在相机系撒点再反算到世界系，保证所有点在相机前方。
+
+    ``cam_up`` 是世界“上”方向 ``WORLD_UP`` 在相机系里的方向（``R w``，模拟 IMU）；
+    ``prior_tilt_deg > 0`` 把它绕随机水平轴偏转，用来模拟先验误差。
+    """
+    rng = np.random.default_rng(seed)
+    rot_gt = rodrigues(rng.normal(0.0, 0.4, size=3))
+    t_gt = rng.normal(0.0, 0.5, size=3)
+    pc = np.column_stack(
+        [rng.uniform(-1.5, 1.5, n), rng.uniform(-1.0, 1.0, n), rng.uniform(2.5, 6.0, n)]
+    )
+    pts = (pc - t_gt) @ rot_gt
+    dirs = pc / np.linalg.norm(pc, axis=1, keepdims=True)
+    if noise_deg > 0.0:
+        tangent = rng.normal(size=(n, 3))
+        tangent -= np.sum(tangent * dirs, axis=1, keepdims=True) * dirs
+        tangent /= np.linalg.norm(tangent, axis=1, keepdims=True)
+        theta = np.radians(noise_deg) * rng.normal(size=n)
+        dirs = dirs * np.cos(theta)[:, None] + tangent * np.sin(theta)[:, None]
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    out_idx = np.array([], dtype=np.intp)
+    if outlier_ratio > 0.0:
+        n_out = int(round(outlier_ratio * n))
+        out_idx = rng.choice(n, size=n_out, replace=False)
+        dirs[out_idx] = rng.normal(size=(n_out, 3))
+        dirs[out_idx] /= np.linalg.norm(dirs[out_idx], axis=1, keepdims=True)
+    cam_up = rot_gt @ WORLD_UP
+    if prior_tilt_deg > 0.0:
+        axis = rng.normal(size=3)
+        axis -= (axis @ cam_up) * cam_up
+        axis /= np.linalg.norm(axis)
+        cam_up = rodrigues(axis * np.radians(prior_tilt_deg)) @ cam_up
+    return {"pts": pts, "dirs": dirs, "R": rot_gt, "t": t_gt, "cam_up": cam_up, "out": out_idx}
+
+
+def _pixels_from_bearings(directions: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """相机系射线 → 像素（``K d`` 齐次归一化）；外点的 z 可能非正，夹住分母避免除零。"""
+    q = directions @ k.T
+    z = q[:, 2:3]
+    z = np.where(np.abs(z) < 1e-9, 1e-9, z)
+    return q[:, :2] / z
+
+
+def section_known_axis() -> None:
+    """⑧ 已知旋转轴（重力先验）的 2 点 PnP：位姿只剩 4 自由度，2 点就够。"""
+    _header("【八】已知旋转轴（重力先验）的 2 点 PnP：采样成本 w²，前提是先验可信")
+
+    print("先验：世界系“上”方向 w=(0,1,0) 在相机系里指向 c（IMU 给出），即 R w = c。")
+    print("满足它的旋转是一维族 R = Rot(c,θ) R0（只剩转角 θ），加上平移共 4 个未知量，")
+    print("每个点 2 个约束 → 2 个点就是最小配置。RANSAC 采样成本从 P3P 的 w³ 降到 w²。\n")
+
+    # ① 两个点给 1–2 组候选；第 3 个点分开它们
+    sc = _axis_scene(n=3, noise_deg=0.0, seed=39)
+    sols = pnp_known_axis(sc["pts"][:2], sc["dirs"][:2], WORLD_UP, sc["cam_up"])
+    print(f"2 个无噪声点 → {len(sols)} 组候选（随机构型约 4 成有 2 组正深度解）:")
+    print(
+        f"{'候选':>4} {'旋转误差/°':>12} {'平移误差':>12} "
+        f"{'先验角(Rw,c)/°':>16} {'两点最大角残差/°':>18} {'第3点角误差/°':>15}"
+    )
+    third_errs: list[float] = []
+    for idx, (rot, tvec) in enumerate(sols):
+        q = sc["pts"][:2] @ rot.T + tvec
+        res2 = max(direction_angle_deg(q[i], sc["dirs"][i]) for i in range(2))
+        res3 = direction_angle_deg(rot @ sc["pts"][2] + tvec, sc["dirs"][2])
+        third_errs.append(res3)
+        prior = direction_angle_deg(rot @ WORLD_UP, sc["cam_up"])
+        print(
+            f"{idx:>4} {_num(rotation_angle_deg(sc['R'], rot), 12)} "
+            f"{_num(float(np.linalg.norm(tvec - sc['t'])), 12)} {_num(prior, 16)} "
+            f"{_num(res2, 18)} {_num(res3, 15)}"
+        )
+    print("  · 两个候选都精确满足先验与 2 个点的射线约束（角残差 ~1e-12° 量级）；")
+    print(
+        f"    第 3 个点一投，真解 ~1e-12°、另一个差 {max(third_errs):.1f}° "
+        "→ 2 点解不唯一，一样要靠 RANSAC / 第 3 点。"
+    )
+
+    # ② 同一批点用 P3P：先验把多解砍成唯一解（解析消歧）
+    sols3 = p3p(sc["pts"], sc["dirs"])
+    print(f"\n同一批 3 个点交给 P3P → {len(sols3)} 组候选，按先验角 angle(R w, c) 看:")
+    print(f"{'候选':>4} {'旋转误差/°':>12} {'先验角(Rw,c)/°':>16} {'三点最大角残差/°':>18}")
+    for idx, (rot, tvec) in enumerate(sols3):
+        q = sc["pts"] @ rot.T + tvec
+        res3 = max(direction_angle_deg(q[i], sc["dirs"][i]) for i in range(3))
+        prior = direction_angle_deg(rot @ WORLD_UP, sc["cam_up"])
+        print(
+            f"{idx:>4} {_num(rotation_angle_deg(sc['R'], rot), 12)} "
+            f"{_num(prior, 16)} {_num(res3, 18)}"
+        )
+    print("  · P3P 的几组解对 3 个点都精确；只有 1 组满足先验（先验角 ~1e-12° 量级，")
+    print("    其余差几十度）→ 有先验时第 4 个点都不需要：先验本身就是消歧器。")
+    print("    2 点 P2P 更进一步：连第 3 个点也不要，直接把先验写进方程。")
+
+    # ③ 采样成本
+    print("\n采样次数 N = log(0.001) / log(1−wᵏ)（99.9% 置信度）:")
+    print(f"\n{'内点率 w':>8} | {'6 点 DLT':>12} {'4 点 EPnP':>12} {'3 点 P3P':>12} {'2 点已知轴':>12}")
+    print("-" * 68)
+    for w in (0.9, 0.7, 0.5, 0.3, 0.2):
+        cells = []
+        for size in (6, 4, 3, 2):
+            n_it = _ransac_iters(w, size)
+            cells.append("∞" if not np.isfinite(n_it) else f"{n_it:,}")
+        print(f"{w:>8.1f} | {cells[0]:>12} {cells[1]:>12} {cells[2]:>12} {cells[3]:>12}")
+    print(f"\n外点率 70%（w=0.3）: P3P 要 {_ransac_iters(0.3, 3)} 次 → 已知轴只要 {_ransac_iters(0.3, 2)} 次；")
+    print(f"外点率 80%（w=0.2）: P3P 要 {_ransac_iters(0.2, 3)} 次 → 已知轴只要 {_ransac_iters(0.2, 2)} 次。")
+
+    # ④ RANSAC 实测对照（同一批数据、同一内点阈值 0.01 rad）
+    k = camera_matrix()
+    print("\nRANSAC 对照：60 点、0.25° 角噪声、同一批外点；已知轴 P2P 用 2 点采样 + 0.01 rad 角阈值，")
+    print("  P3P 用 3 点采样 + 8 px 阈值（= 0.01 rad @ f=800）；耗时取 3 次重复的最小值。")
+    print(f"\n{'外点率':>6} | {'2 点已知轴 P2P':>30} | {'3 点 P3P':>30}")
+    print(f"{'':>6} | {'旋转/°':>9} {'内点':>5} {'耗时/ms':>10} | {'旋转/°':>9} {'内点':>5} {'耗时/ms':>10}")
+    print("-" * 76)
+    for ratio in (0.0, 0.2, 0.4, 0.5, 0.6, 0.7):
+        sc = _axis_scene(n=60, noise_deg=0.25, seed=11, outlier_ratio=ratio)
+        uv = _pixels_from_bearings(sc["dirs"], k)
+        best_ax = None
+        for _ in range(3):
+            t0 = time.perf_counter()
+            rot, tvec, mask, rms = pnp_known_axis_ransac(
+                sc["pts"], sc["dirs"], WORLD_UP, sc["cam_up"],
+                threshold=0.01, max_iters=3000, seed=0, min_inliers=4,
+            )
+            dt_axis = (time.perf_counter() - t0) * 1000.0
+            if best_ax is None or dt_axis < best_ax[0]:
+                best_ax = (dt_axis, rot, mask)
+        best_p3p = None
+        for _ in range(3):
+            t0 = time.perf_counter()
+            rot_p, tvec_p, mask_p, rms_p = pnp_ransac(
+                sc["pts"], uv, k, threshold=8.0, max_iters=3000, seed=0,
+                solver="p3p", min_inliers=4,
+            )
+            dt_p3p = (time.perf_counter() - t0) * 1000.0
+            if best_p3p is None or dt_p3p < best_p3p[0]:
+                best_p3p = (dt_p3p, rot_p, mask_p)
+        print(
+            f"{ratio * 100:>5.0f}% | {rotation_angle_deg(sc['R'], best_ax[1]):>9.4f} "
+            f"{int(best_ax[2].sum()):>5} {best_ax[0]:>10.1f} | "
+            f"{rotation_angle_deg(sc['R'], best_p3p[1]):>9.4f} "
+            f"{int(best_p3p[2].sum()):>5} {best_p3p[0]:>10.1f}"
+        )
+
+    # ⑤ 先验本身不准时（IMU 偏了 Δ）：误差 1:1 传到位姿
+    print("\n先验误差的影响：把 IMU 测到的“上”方向绕随机水平轴偏转 Δ；")
+    print("  40 点、0.25° 噪声，10 组种子取中位数，并列出最差一组:")
+    print(f"{'Δ/°':>6} | {'2 点 P2P 旋转误差/°':>20} {'（最大）':>10} | {'3 点 P3P 旋转误差/°':>18}")
+    print("-" * 68)
+    for tilt in (0.0, 0.5, 2.0, 5.0, 10.0):
+        axis_errs: list[float] = []
+        p3p_errs: list[float] = []
+        for trial in range(10):
+            sc = _axis_scene(n=40, noise_deg=0.25, seed=100 + trial, prior_tilt_deg=tilt)
+            rot, _t, mask, _rms = pnp_known_axis_ransac(
+                sc["pts"], sc["dirs"], WORLD_UP, sc["cam_up"],
+                threshold=0.01, max_iters=1000, seed=trial,
+            )
+            if mask.any():
+                axis_errs.append(rotation_angle_deg(sc["R"], rot))
+            uv = _pixels_from_bearings(sc["dirs"], k)
+            rot_p, _tp, _mp, _rp = pnp_ransac(
+                sc["pts"], uv, k, threshold=8.0, max_iters=3000, seed=trial,
+                solver="p3p", min_inliers=4,
+            )
+            p3p_errs.append(rotation_angle_deg(sc["R"], rot_p))
+        print(
+            f"{tilt:>6.1f} | {_num(float(np.median(axis_errs)), 20)} "
+            f"{_num(float(np.max(axis_errs)), 10)} | {_num(float(np.median(p3p_errs)), 18)}"
+        )
+
+    print("\n读法：")
+    print("  · 采样成本：2 点采样 w² 又比 3 点 P3P 便宜一个 1/w（外点 70%: 253 → 74 次），")
+    print("    而且先验准的时候多数档也更准——旋转被钉在 1 维族里，少了 2 个自由度")
+    print("  · 代价写在最后一张表：先验把旋转钉死，误差几乎 1:1 传到位姿，P3P 完全不受影响")
+    print("    → IMU 够准（~0.1–0.5°）才值得用；先验误差不确定时要把它算进阈值，或退回 P3P")
+
+
 def main() -> None:
-    print("项目六：最小配置求解器（5 点法 / P3P / EPnP / gP3P）——采样点数与全点平均的两条路")
+    print(
+        "项目六：最小配置求解器（5 点法 / P3P / EPnP / gP3P / 已知轴 P2P）"
+        "——采样点数与全点平均的两条路"
+    )
     section_five_point()
     section_sampling_cost()
     section_p3p_ambiguity()
@@ -566,6 +759,7 @@ def main() -> None:
     section_five_point_ransac()
     section_epnp()
     section_gp3p()
+    section_known_axis()
     print("\n" + "=" * TITLE_WIDTH)
     print("结论：最小配置求解器买的不是精度，是低内点率下的**可行性**。")
     print("      代价是单次求解贵 1~2 个数量级，且解不唯一、必须配 RANSAC。")

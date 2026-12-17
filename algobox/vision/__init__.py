@@ -22,7 +22,8 @@
 * :mod:`~algobox.vision.edges`       —— Sobel 梯度、Canny（含 Otsu 自动阈值）、LoG
 * :mod:`~algobox.vision.corners`     —— Harris / Shi-Tomasi、X 角点校验、亚像素精化
 * :mod:`~algobox.vision.geometry`    —— 基础/本质矩阵、三角化、PnP、立体矫正、手眼标定
-* :mod:`~algobox.vision.minimal_solvers` —— 5 点法本质矩阵、P3P、EPnP、广义相机 gP3P（最小配置求解器）
+* :mod:`~algobox.vision.minimal_solvers` —— 5 点法本质矩阵、P3P、EPnP、广义相机 gP3P、
+  已知旋转轴 2 点 PnP（最小配置求解器）
 * :mod:`~algobox.vision.sfm`         —— 光束法平差（BA）、多视图三角化、增量式 SfM
 * :mod:`~algobox.vision.hough`       —— Hough 直线 / 圆检测
 * :mod:`~algobox.vision.matching`    —— NCC 模板匹配、多尺度、峰值提取
@@ -95,6 +96,9 @@ from .minimal_solvers import (
     gpnp_refine,
     normalize_observations,
     p3p,
+    pnp_known_axis,
+    pnp_known_axis_ransac,
+    pnp_known_axis_refine,
     ransac_essential_5point,
 )
 from .metrics import evaluate_restoration, mae, mse, psnr, ssim
@@ -180,6 +184,9 @@ __all__ = [
     "gp3p",
     "gpnp_refine",
     "gpnp_ransac",
+    "pnp_known_axis",
+    "pnp_known_axis_refine",
+    "pnp_known_axis_ransac",
     # sfm
     "bundle_adjust",
     "triangulate_multiview",

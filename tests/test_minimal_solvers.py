@@ -11,6 +11,9 @@
   这里不能容忍 1e-3 度的误差——那说明多项式系数或基构造有常数项的偏差。
 * gP3P（广义相机）：同样要求无噪声精确复原；另加两条结构判据——原点全为 0 时
   必须与 ``p3p`` 解集一致，且每个候选对 3 条射线的垂距都是机器精度、深度为正。
+* 已知旋转轴 P2P（``pnp_known_axis*``）：无噪声精确复原；每个候选必须精确满足
+  先验 ``R w = c`` 与两点射线约束；P3P 的解集里只有真解满足先验（先验消歧）；
+  精化后先验严格成立且误差下降。
 
 运行：``python -m unittest tests.test_minimal_solvers -v``
 """
@@ -34,6 +37,9 @@ from algobox.vision.minimal_solvers import (
     gpnp_refine,
     normalize_observations,
     p3p,
+    pnp_known_axis,
+    pnp_known_axis_ransac,
+    pnp_known_axis_refine,
     ransac_essential_5point,
 )
 
@@ -48,6 +54,15 @@ def _rotation_angle_deg(rot_a: np.ndarray, rot_b: np.ndarray) -> float:
         [rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]]
     ))
     return float(np.degrees(np.arctan2(0.5 * skew_norm, cos_t)))
+
+
+def _vector_angle_deg(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
+    """两个向量的夹角（度），同样用 atan2 规避 0 附近 ``arccos`` 的 √ε 放大。"""
+    a = np.asarray(vec_a, dtype=np.float64)
+    b = np.asarray(vec_b, dtype=np.float64)
+    a = a / np.linalg.norm(a)
+    b = b / np.linalg.norm(b)
+    return float(np.degrees(np.arctan2(float(np.linalg.norm(np.cross(a, b))), float(a @ b))))
 
 
 def _two_view(seed: int = 0, n: int = 5) -> dict:
@@ -627,6 +642,326 @@ class TestGPnPRansac(unittest.TestCase):
         self.assertEqual(tvec.shape, (3,))
 
 
+class TestKnownAxisPnp(unittest.TestCase):
+    """已知旋转轴 / 重力先验的 2 点 PnP（``pnp_known_axis*``）。
+
+    先验 ``R w = c`` 把位姿砍到 4 自由度，2 个点就是最小配置。
+    """
+
+    WORLD_UP = np.array([0.0, 1.0, 0.0])
+
+    def _scene(self, n: int = 40, noise_deg: float = 0.25, seed: int = 7,
+               outlier_ratio: float = 0.0, prior_tilt_deg: float = 0.0):
+        """在相机系里撒点再反算到世界系，保证所有点都在相机前方。"""
+        rng = np.random.default_rng(seed)
+        rot_gt = rodrigues(rng.normal(0.0, 0.4, size=3))
+        t_gt = rng.normal(0.0, 0.5, size=3)
+        pc = np.column_stack(
+            [
+                rng.uniform(-1.5, 1.5, n),
+                rng.uniform(-1.0, 1.0, n),
+                rng.uniform(2.5, 6.0, n),
+            ]
+        )
+        pts = (pc - t_gt) @ rot_gt                     # X_c = R X_w + t ⇒ X_w = Rᵀ(X_c − t)
+        dirs = pc / np.linalg.norm(pc, axis=1, keepdims=True)
+        if noise_deg > 0.0:
+            tangent = rng.normal(size=(n, 3))
+            tangent -= np.sum(tangent * dirs, axis=1, keepdims=True) * dirs
+            tangent /= np.linalg.norm(tangent, axis=1, keepdims=True)
+            theta = np.radians(noise_deg) * rng.normal(size=n)
+            dirs = dirs * np.cos(theta)[:, None] + tangent * np.sin(theta)[:, None]
+            dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        out_idx = np.array([], dtype=np.intp)
+        if outlier_ratio > 0.0:
+            n_out = int(round(outlier_ratio * n))
+            out_idx = rng.choice(n, size=n_out, replace=False)
+            dirs[out_idx] = rng.normal(size=(n_out, 3))
+            dirs[out_idx] /= np.linalg.norm(dirs[out_idx], axis=1, keepdims=True)
+        cam_up = rot_gt @ self.WORLD_UP
+        if prior_tilt_deg > 0.0:
+            axis = rng.normal(size=3)
+            axis -= (axis @ cam_up) * cam_up
+            axis /= np.linalg.norm(axis)
+            cam_up = rodrigues(axis * np.radians(prior_tilt_deg)) @ cam_up
+        return pts, dirs, rot_gt, t_gt, cam_up, out_idx
+
+    def test_exact_pose(self) -> None:
+        """无噪声：20 组随机构型，每组都必须精确复原，且候选数在 1–2 个之间。"""
+        counts = {1: 0, 2: 0}
+        for seed in range(20):
+            pts, dirs, rot_gt, t_gt, cam_up, _ = self._scene(n=2, noise_deg=0.0, seed=seed)
+            sols = pnp_known_axis(pts, dirs, self.WORLD_UP, cam_up)
+            self.assertGreaterEqual(len(sols), 1)
+            self.assertLessEqual(len(sols), 2)
+            counts[len(sols)] += 1
+            best_rot = min(_rotation_angle_deg(rot_gt, r) for r, _t in sols)
+            best_t = min(float(np.linalg.norm(t - t_gt)) for _r, t in sols)
+            self.assertLess(best_rot, 1e-6, f"seed={seed} 旋转误差 {best_rot:.2e}°")
+            self.assertLess(best_t, 1e-6)
+            for rot, _t in sols:
+                self.assertAlmostEqual(float(np.linalg.det(rot)), 1.0, places=10)
+                np.testing.assert_allclose(rot @ rot.T, np.eye(3), atol=1e-10)
+        self.assertGreater(counts[2], 0, "随机构型里应当出现两组正深度候选的歧义情形")
+
+    def test_candidates_satisfy_prior_and_bearings(self) -> None:
+        """每个候选都必须精确满足先验 ``R w = c``，且对两点角残差机器精度、深度为正。"""
+        pts, dirs, _rot_gt, _t_gt, cam_up, _ = self._scene(n=3, noise_deg=0.0, seed=1)
+        sols = pnp_known_axis(pts[:2], dirs[:2], self.WORLD_UP, cam_up)
+        self.assertEqual(len(sols), 2, "这个固定配置应给出两组正深度候选（歧义）")
+        for rot, tvec in sols:
+            self.assertLess(_vector_angle_deg(rot @ self.WORLD_UP, cam_up), 1e-5)
+            q = pts[:2] @ rot.T + tvec
+            depth = np.einsum("ij,ij->i", q, dirs[:2])
+            self.assertTrue(np.all(depth > 0.0))
+            for i in range(2):
+                self.assertLess(_vector_angle_deg(q[i], dirs[i]), 1e-5)
+
+    def test_third_point_disambiguates(self) -> None:
+        """只有 2 个点时有 2 组候选；第 3 个点的角误差把真假分开。"""
+        pts, dirs, rot_gt, _t_gt, cam_up, _ = self._scene(n=3, noise_deg=0.0, seed=1)
+        sols = pnp_known_axis(pts[:2], dirs[:2], self.WORLD_UP, cam_up)
+        self.assertEqual(len(sols), 2)
+        errs = []
+        for rot, tvec in sols:
+            q = rot @ pts[2] + tvec
+            errs.append(_vector_angle_deg(q, dirs[2]))
+        errs.sort()
+        self.assertLess(errs[0], 1e-5, "真候选对第 3 点的角误差应是机器精度")
+        self.assertGreater(errs[1], 1.0, "另一个候选对第 3 点应明显偏离")
+        # 真候选的旋转必须就是真值
+        self.assertTrue(any(_rotation_angle_deg(rot_gt, r) < 1e-6 for r, _t in sols))
+
+    def test_prior_disambiguates_p3p(self) -> None:
+        """P3P 的解集里按先验 ``angle(R w, c)`` 筛选：只有真解满足先验。"""
+        pts, dirs, rot_gt, _t_gt, cam_up, _ = self._scene(n=3, noise_deg=0.0, seed=1)
+        sol_p3p = p3p(pts[:3], dirs[:3])
+        self.assertGreaterEqual(len(sol_p3p), 2, "这个配置需要 P3P 给出多个候选")
+        mismatch = [_vector_angle_deg(r @ self.WORLD_UP, cam_up) for r, _t in sol_p3p]
+        best = int(np.argmin(mismatch))
+        self.assertLess(mismatch[best], 1e-5, "真解必须先验一致")
+        self.assertGreater(max(mismatch), 10.0, "其余 P3P 解应先验失配")
+        self.assertLess(_rotation_angle_deg(rot_gt, sol_p3p[best][0]), 1e-6)
+        # 先验筛出来的 P3P 解与 2 点求解器的候选之一完全一致
+        sols2 = pnp_known_axis(pts[:2], dirs[:2], self.WORLD_UP, cam_up)
+        rot_b, t_b = sol_p3p[best]
+        self.assertTrue(
+            any(
+                _rotation_angle_deg(rot_b, r) < 1e-6 and float(np.linalg.norm(t_b - t)) < 1e-6
+                for r, t in sols2
+            ),
+            "先验筛选出的 P3P 解应与 2 点求解器的真候选一致",
+        )
+
+    def test_prior_scaling_and_sign_flip_invariance(self) -> None:
+        """先验向量等比例缩放、同时反号定义的是同一个旋转族，解集必须一致。"""
+        pts, dirs, _rot_gt, _t_gt, cam_up, _ = self._scene(n=2, noise_deg=0.0, seed=1)
+        base = pnp_known_axis(pts, dirs, self.WORLD_UP, cam_up)
+        self.assertEqual(len(base), 2)
+        for world_dir, cam_dir in (
+            (5.0 * self.WORLD_UP, 0.3 * cam_up),
+            (-self.WORLD_UP, -cam_up),
+        ):
+            other = pnp_known_axis(pts, dirs, world_dir, cam_dir)
+            self.assertEqual(len(other), len(base))
+            for r, t in base:
+                self.assertTrue(
+                    any(
+                        _rotation_angle_deg(r, r2) < 1e-6 and float(np.linalg.norm(t - t2)) < 1e-6
+                        for r2, t2 in other
+                    )
+                )
+
+    def test_antiparallel_prior_direction(self) -> None:
+        """世界“上”在相机系里恰好翻转 180°（w 与 c 反向）时也要精确复原。"""
+        rot_gt = rodrigues(np.array([1.0, 0.0, 0.0]) * np.pi)   # y ↦ −y
+        rng = np.random.default_rng(4)
+        pc = rng.uniform([-1.5, -1.0, 3.0], [1.5, 1.0, 6.0], size=(2, 3))
+        t_gt = np.array([0.1, 0.2, 0.3])
+        pts = (pc - t_gt) @ rot_gt
+        dirs = pc / np.linalg.norm(pc, axis=1, keepdims=True)
+        cam_up = rot_gt @ self.WORLD_UP
+        self.assertLess(_vector_angle_deg(cam_up, -self.WORLD_UP), 1e-12)
+        sols = pnp_known_axis(pts, dirs, self.WORLD_UP, cam_up)
+        self.assertGreaterEqual(len(sols), 1)
+        self.assertLess(min(_rotation_angle_deg(rot_gt, r) for r, _t in sols), 1e-6)
+        self.assertLess(min(float(np.linalg.norm(t - t_gt)) for _r, t in sols), 1e-6)
+
+    def test_scale_equivariance(self) -> None:
+        """世界点同乘 s：旋转不变、平移乘 s、候选数不变。"""
+        pts, dirs, _rot_gt, _t_gt, cam_up, _ = self._scene(n=2, noise_deg=0.0, seed=3)
+        scale = 2.5
+        base = pnp_known_axis(pts, dirs, self.WORLD_UP, cam_up)
+        scaled = pnp_known_axis(pts * scale, dirs, self.WORLD_UP, cam_up)
+        self.assertEqual(len(base), len(scaled))
+        for r, t in scaled:
+            self.assertTrue(
+                any(
+                    _rotation_angle_deg(r, r0) < 1e-6 and float(np.linalg.norm(t - scale * t0)) < 1e-6
+                    for r0, t0 in base
+                )
+            )
+
+    def test_axis_rotation_angle_helpers(self) -> None:
+        """内部几何工具：转角投影精确还原真转角、``_rotation_between`` 把 a 转到 b。"""
+        from algobox.vision.minimal_solvers import _axis_rotation_angle, _rotation_between
+
+        rng = np.random.default_rng(0)
+        for _ in range(20):
+            axis = rng.normal(size=3)
+            axis /= np.linalg.norm(axis)
+            theta = float(rng.uniform(-np.pi + 0.1, np.pi - 0.1))
+            self.assertAlmostEqual(
+                _axis_rotation_angle(rodrigues(axis * theta), axis), theta, places=10
+            )
+            other = rng.normal(size=3)
+            rot = _rotation_between(axis, other)
+            self.assertAlmostEqual(float(np.linalg.det(rot)), 1.0, places=10)
+            self.assertLess(_vector_angle_deg(rot @ axis, other), 1e-9)
+
+    def test_refine_projects_and_improves(self) -> None:
+        """从一个 6 自由度扰动的初值出发：精化后先验严格成立、角 RMS 与误差都下降。"""
+        pts, dirs, rot_gt, t_gt, cam_up, _ = self._scene(n=40, noise_deg=0.25, seed=9)
+        rot0 = rodrigues(np.array([0.05, -0.03, 0.02])) @ rot_gt
+        t0 = t_gt + np.array([0.03, -0.02, 0.04])
+        self.assertGreater(_vector_angle_deg(rot0 @ self.WORLD_UP, cam_up), 1.0)
+
+        def rms_of(rot: np.ndarray, tvec: np.ndarray) -> float:
+            q = pts @ rot.T + tvec
+            qhat = q / np.linalg.norm(q, axis=1, keepdims=True)
+            ang = np.arctan2(
+                np.linalg.norm(np.cross(qhat, dirs), axis=1), np.einsum("ij,ij->i", qhat, dirs)
+            )
+            return float(np.sqrt(np.mean(ang * ang)))
+
+        rot_ref, t_ref, rms = pnp_known_axis_refine(pts, dirs, self.WORLD_UP, cam_up, rot0, t0)
+        self.assertLess(_vector_angle_deg(rot_ref @ self.WORLD_UP, cam_up), 1e-5)
+        self.assertLess(rms, 0.5 * rms_of(rot0, t0))
+        self.assertAlmostEqual(rms, rms_of(rot_ref, t_ref), places=10)
+        self.assertLess(_rotation_angle_deg(rot_gt, rot_ref), _rotation_angle_deg(rot_gt, rot0))
+        self.assertLess(float(np.linalg.norm(t_ref - t_gt)), float(np.linalg.norm(t0 - t_gt)))
+
+    def test_ransac_with_outliers(self) -> None:
+        """40% 外点 + 0.25° 噪声：2 点采样应收敛、标出外点且保持先验。"""
+        pts, dirs, rot_gt, t_gt, cam_up, out_idx = self._scene(
+            n=60, noise_deg=0.25, seed=11, outlier_ratio=0.4
+        )
+        rot, tvec, mask, rms = pnp_known_axis_ransac(
+            pts, dirs, self.WORLD_UP, cam_up, threshold=0.01, max_iters=2000, seed=0
+        )
+        self.assertLess(_rotation_angle_deg(rot_gt, rot), 0.3)
+        self.assertLess(float(np.linalg.norm(tvec - t_gt)), 0.05)
+        self.assertGreaterEqual(int(mask.sum()), 30)
+        self.assertEqual(int(mask[out_idx].sum()), 0)
+        self.assertLess(rms, 0.01)
+        self.assertLess(_vector_angle_deg(rot @ self.WORLD_UP, cam_up), 1e-5)
+
+    def test_ransac_clean_data(self) -> None:
+        pts, dirs, rot_gt, t_gt, cam_up, _ = self._scene(n=30, noise_deg=0.2, seed=5)
+        rot, tvec, mask, rms = pnp_known_axis_ransac(
+            pts, dirs, self.WORLD_UP, cam_up, threshold=0.01, seed=1
+        )
+        self.assertLess(_rotation_angle_deg(rot_gt, rot), 0.3)
+        self.assertLess(float(np.linalg.norm(tvec - t_gt)), 0.05)
+        self.assertGreaterEqual(int(mask.sum()), 28)
+        self.assertLess(rms, 0.01)
+
+    def test_ransac_high_outlier_ratio_with_small_budget(self) -> None:
+        """外点 70%：``w²`` 采样在 120 次预算内就能收敛（P3P 的 ``w³`` 需要更多）。"""
+        pts, dirs, rot_gt, _t_gt, cam_up, out_idx = self._scene(
+            n=60, noise_deg=0.25, seed=21, outlier_ratio=0.7
+        )
+        rot, tvec, mask, rms = pnp_known_axis_ransac(
+            pts, dirs, self.WORLD_UP, cam_up, threshold=0.01, max_iters=120, seed=1
+        )
+        self.assertLess(_rotation_angle_deg(rot_gt, rot), 0.4)
+        self.assertGreaterEqual(int(mask.sum()), 14)
+        self.assertEqual(int(mask[out_idx].sum()), 0)
+        self.assertLess(rms, 0.01)
+
+    def test_degenerate_configurations_return_empty(self) -> None:
+        """射线都垂直于旋转轴、或 ΔY 平行于轴（θ 不可观）：返回空列表而不是垃圾解。"""
+        # 两条射线都在 xy 平面内 → c·d_i = 0；线性方程退化为 0 = k
+        rays = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        self.assertEqual(
+            pnp_known_axis(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0]]), rays,
+                           [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+            [],
+        )
+        self.assertEqual(
+            pnp_known_axis(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 2.0]]), rays,
+                           [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+            [],
+        )
+        # ΔY 平行于旋转轴 c：绕 c 旋转不改变 Y0 − Y1，θ 定不出来
+        pts_para = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 3.0]])
+        dirs = np.array([[0.0, 0.0, 1.0], [0.1, 0.0, 1.0]])
+        self.assertEqual(
+            pnp_known_axis(pts_para, dirs, [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+            [],
+        )
+
+    def test_invalid_inputs_raise(self) -> None:
+        pts, dirs, _rot_gt, _t_gt, cam_up, _ = self._scene(n=6, noise_deg=0.0, seed=2)
+        wup = self.WORLD_UP
+        with self.assertRaises(ValueError):
+            pnp_known_axis(pts[:3], dirs[:3], wup, cam_up)
+        with self.assertRaises(ValueError):
+            pnp_known_axis(pts[:1], dirs[:1], wup, cam_up)
+        with self.assertRaises(ValueError):
+            pnp_known_axis(np.stack([pts[0], pts[0]]), dirs[:2], wup, cam_up)
+        with self.assertRaises(ValueError):
+            pnp_known_axis(pts[:2], np.zeros((2, 3)), wup, cam_up)
+        with self.assertRaises(ValueError):
+            pnp_known_axis(pts[:2], dirs[:2], np.zeros(3), cam_up)
+        with self.assertRaises(ValueError):
+            pnp_known_axis(pts[:2], dirs[:2], wup, np.zeros(3))
+        bad = pts[:2].copy()
+        bad[0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            pnp_known_axis(bad, dirs[:2], wup, cam_up)
+        # 精化
+        with self.assertRaises(ValueError):
+            pnp_known_axis_refine(pts, dirs[:-1], wup, cam_up, np.eye(3), np.zeros(3))
+        with self.assertRaises(ValueError):
+            pnp_known_axis_refine(np.zeros((0, 3)), np.zeros((0, 3)), wup, cam_up, np.eye(3), np.zeros(3))
+        bad_dirs = dirs.copy()
+        bad_dirs[0] = 0.0
+        with self.assertRaises(ValueError):
+            pnp_known_axis_refine(pts, bad_dirs, wup, cam_up, np.eye(3), np.zeros(3))
+        # RANSAC
+        with self.assertRaises(ValueError):
+            pnp_known_axis_ransac(pts, dirs[:-1], wup, cam_up)
+        with self.assertRaises(ValueError):
+            pnp_known_axis_ransac(pts, dirs, wup, cam_up, threshold=0.0)
+        with self.assertRaises(ValueError):
+            pnp_known_axis_ransac(pts, dirs, wup, cam_up, max_iters=0)
+        with self.assertRaises(ValueError):
+            pnp_known_axis_ransac(pts, dirs, wup, cam_up, min_inliers=2)
+        with self.assertRaises(ValueError):
+            pnp_known_axis_ransac(pts[:2], dirs[:2], wup, cam_up)
+        with self.assertRaises(ValueError):
+            pnp_known_axis_ransac(pts, bad_dirs, wup, cam_up)
+        with self.assertRaises(ValueError):
+            pnp_known_axis_ransac(pts, dirs, np.zeros(3), cam_up)
+
+    def test_no_model_returns_empty_mask(self) -> None:
+        """随机方向 + 极小阈值：不抛错，返回零掩码、``inf`` 与合法形状。"""
+        rng = np.random.default_rng(13)
+        pts = rng.uniform(-1.0, 1.0, size=(12, 3))
+        dirs = rng.normal(size=(12, 3))
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        wup = self.WORLD_UP
+        cam_up = np.array([0.0, 1.0, 0.0])
+        rot, tvec, mask, rms = pnp_known_axis_ransac(
+            pts, dirs, wup, cam_up, threshold=1e-9, max_iters=5, seed=0
+        )
+        self.assertFalse(bool(mask.any()))
+        self.assertEqual(float(rms), float("inf"))
+        self.assertEqual(rot.shape, (3, 3))
+        self.assertEqual(tvec.shape, (3,))
+
+
 class TestSamplingFormula(unittest.TestCase):
     def test_adaptive_iters_orders(self) -> None:
         """采样次数必须随采样点数增加而**指数**增长——这是整篇文章的立论基础。"""
@@ -637,12 +972,15 @@ class TestSamplingFormula(unittest.TestCase):
         n6 = _adaptive_iters(w, sample_size=6, confidence=0.999, limit=10**9)
         n5 = _adaptive_iters(w, sample_size=5, confidence=0.999, limit=10**9)
         n3 = _adaptive_iters(w, sample_size=3, confidence=0.999, limit=10**9)
+        n2 = _adaptive_iters(w, sample_size=2, confidence=0.999, limit=10**9)
         self.assertGreater(n8, n6)
         self.assertGreater(n6, n5)
         self.assertGreater(n5, n3)
+        self.assertGreater(n3, n2)
         # w=0.5: N = log(0.001)/log(1-0.5^k)
         self.assertEqual(n8, int(np.ceil(np.log(1e-3) / np.log1p(-(0.5**8)))))
         self.assertEqual(n3, int(np.ceil(np.log(1e-3) / np.log1p(-(0.5**3)))))
+        self.assertEqual(n2, int(np.ceil(np.log(1e-3) / np.log1p(-(0.5**2)))))
 
 
 if __name__ == "__main__":

@@ -11,15 +11,15 @@
    采样点数。8 点法 ``k=8``、6 点 DLT ``k=6``，内点率 ``w`` 一低，``wᵏ``
    就掉到地板上：
 
-   ======  ==========  ==========  ==========  ==========  ==========
-   内点率   8 点法      6 点 DLT    5 点法      4 点 EPnP   3 点 P3P
-   ======  ==========  ==========  ==========  ==========  ==========
-   0.90    13 次       10 次        8 次        7 次        6 次
-   0.70    117 次      56 次        38 次       26 次       17 次
-   0.50    1765 次     439 次       218 次      107 次      52 次
-   0.30    10.5 万次   9473 次      2840 次     850 次      253 次
-   0.20    270 万次    10.8 万次    2.2 万次    4314 次     861 次
-   ======  ==========  ==========  ==========  ==========  ==========
+   ======  ==========  ==========  ==========  ==========  ==========  ====================
+   内点率   8 点法      6 点 DLT    5 点法      4 点 EPnP   3 点 P3P    2 点（已知轴，w²）
+   ======  ==========  ==========  ==========  ==========  ==========  ====================
+   0.90    13 次       10 次        8 次        7 次        6 次        5 次
+   0.70    117 次      56 次        38 次       26 次       17 次       11 次
+   0.50    1765 次     439 次       218 次      107 次      52 次       25 次
+   0.30    10.5 万次   9473 次      2840 次     850 次      253 次      74 次
+   0.20    270 万次    10.8 万次    2.2 万次    4314 次     861 次      170 次
+   ======  ==========  ==========  ==========  ==========  ==========  ====================
 
    也就是说：内点率 30% 时 8 点法要约 10 万次采样才能保证 99.9% 至少抽到
    一组全内点，6 点 DLT 约 9.5 千次，5 点法 2.8 千次，P3P 只要 253 次。
@@ -33,9 +33,13 @@
 第四个求解器 gP3P 把 P3P 推广到**广义相机**：每条观测射线有自己的原点 `o_i`
 与方向 `d_i`（多相机 rig、全景相机），模型 ``R X_i + t = o_i + s_i d_i``；三个
 距离约束仍是三个二次方程，消元到 8 次一元多项式，最多 8 组解。
+第五个求解器 ``pnp_known_axis`` 走的是**先验**这条路：已知旋转轴（IMU 的重力
+方向、地平面法向等）时，旋转只剩 1 个自由度（绕该轴的转角），位姿从 6 自由度
+降到 4 自由度，2 个点给 4 个方程就够了（``w²``）；代价是模型把先验当硬约束，
+先验偏了多少，位姿就偏多少。
 
-四个求解器的数学
-----------------
+各求解器的数学
+--------------
 **5 点法（Nistér）**：5 个点给出 ``x₂ᵀ E x₁ = 0`` 的 5 个齐次方程，解空间是
 9 维线性空间里的 **4 维**零空间：
 
@@ -80,6 +84,21 @@ x 的 10 个根**，特征向量给出 ``(y, z)``，回代得到 10 个候选 ``
 4 维阻尼 Gauss–Newton 批量精化；最后对 ``±β`` 各做一次四点 Kabsch 对齐
 （强制 ``det=+1``，反射侧会被对齐残差过滤），按全体点重投影 RMS 排序返回。
 
+**已知旋转轴的 2 点 PnP（P2P）**：先验写成 ``R w = c``（世界方向 ``w`` 在相机系
+里指向 ``c``），把旋转分解为 ``R = Rot(c,θ) R0``（``R0`` 把 ``w`` 转到 ``c``），
+未知量只剩转角 ``θ`` 与平移 ``t``。记 ``Y_i = R0 X_i``，两点观测满足
+
+.. math::
+
+    s_0 d_0 - s_1 d_1 = \\mathrm{Rot}(c,\\theta)(Y_0 - Y_1)
+
+向 ``c`` 投影（旋转不改变 ``c`` 分量）得到深度的**线性方程**
+``(c·d_0) s_0 − (c·d_1) s_1 = c·(Y_0 − Y_1)``，取模得到深度的二次方程
+``s_0²+s_1²−2(d_0·d_1)s_0s_1 = ‖Y_0−Y_1‖²``；消元得 ≤2 个正深度解，再由
+``s_0d_0 − s_1d_1`` 去掉 ``c`` 分量后的方向定出 ``θ = atan2(q·(c×p), q·p)``。
+先验若被误用（比如倾斜角错 2°），模型里没有别的自由度能吸收它，误差就按 1:1
+进到位姿——这是它和"用先验做消歧的 P3P"的本质区别。
+
 各函数的分工
 ------------
 =========================  ================================================
@@ -90,6 +109,8 @@ P3P                         ``p3p`` ``bearings_from_pixels``
 EPnP                        ``epnp``（4 个控制点 + 零空间 + 批量 GN，O(n)）
 广义相机 P3P                ``gp3p``（非共点射线：消元到 8 次一元多项式 + 三角对齐）
                             ``gpnp_refine`` ``gpnp_ransac``（3 点采样 + 垂距内点）
+已知旋转轴 P2P              ``pnp_known_axis``（2 点 + 先验 ``R w = c``，二次方程）
+                            ``pnp_known_axis_refine`` ``pnp_known_axis_ransac``
 =========================  ================================================
 """
 
@@ -109,6 +130,9 @@ __all__ = [
     "gp3p",
     "gpnp_refine",
     "gpnp_ransac",
+    "pnp_known_axis",
+    "pnp_known_axis_refine",
+    "pnp_known_axis_ransac",
 ]
 
 
@@ -1326,4 +1350,362 @@ def gpnp_ransac(
     if not mask.any():
         return rot, tvec, mask, float("inf")
     rms = float(np.sqrt(np.mean(err[mask] ** 2)))
+    return rot, tvec, mask, rms
+
+
+# --------------------------------------------------------------------------- #
+# 7. 已知旋转轴的 2 点 PnP（重力 / IMU 先验）
+# --------------------------------------------------------------------------- #
+def _rotation_between(a: np.ndarray, b: np.ndarray, eps: float = 1e-12) -> np.ndarray:
+    """把方向 ``a`` 转到方向 ``b`` 的最小旋转（``R a = b``，转轴 ``a × b``）。
+
+    两方向同向返回单位阵；反向（``a·b = −1``）时转轴不唯一，任取一条与 ``a``
+    垂直的单位轴转 180°。它只作为 ``R = Rot(c,θ) R0`` 的基准 ``R0`` 出现，
+    基准的任意性会被后面优化的转角 θ 吸收，所以反向情形怎么选都不影响解集。
+    """
+    a = np.asarray(a, dtype=np.float64).reshape(3)
+    b = np.asarray(b, dtype=np.float64).reshape(3)
+    a = a / np.linalg.norm(a)
+    b = b / np.linalg.norm(b)
+    v = np.cross(a, b)
+    s = float(np.linalg.norm(v))
+    c = float(a @ b)
+    if s < eps:
+        if c > 0.0:
+            return np.eye(3)
+        tmp = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        axis = np.cross(a, tmp)
+        axis = axis / np.linalg.norm(axis)
+        return rodrigues(axis * np.pi)
+    return rodrigues(v / s * np.arctan2(s, c))
+
+
+def _prior_frame(
+    world_dir: np.ndarray, cam_dir: np.ndarray, eps: float = 1e-12
+) -> tuple[np.ndarray, np.ndarray]:
+    """把"已知方向先验"化成标准形 ``R = Rot(u,θ) R0``，返回 ``(u, R0)``。
+
+    先验是 ``R w = c``（``w`` 是世界系里的已知方向，``c`` 是它在相机系里的方向）。
+    取 ``R0`` 为把 ``w`` 转到 ``c`` 的最小旋转，则所有满足先验的旋转恰好构成
+    一维族 ``R = Rot(c,θ) R0``——多出来的那一维就是绕 ``c`` 的转角 θ。
+    """
+    w = np.asarray(world_dir, dtype=np.float64).reshape(3)
+    c = np.asarray(cam_dir, dtype=np.float64).reshape(3)
+    nw = float(np.linalg.norm(w))
+    nc = float(np.linalg.norm(c))
+    if nw < eps or nc < eps:
+        raise ValueError("world_dir / cam_dir 不能为零向量")
+    u = c / nc
+    return u, _rotation_between(w / nw, u)
+
+
+def _bearing_errors(
+    rot: np.ndarray, tvec: np.ndarray, points3d: np.ndarray, bearings: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """每个对应点的角残差（弧度）与沿射线深度。
+
+    用 ``atan2(‖q̂×d‖, q̂·d)`` 而不是 ``arccos(q̂·d)``：夹角接近 0 时 ``arccos``
+    会把 ``1−ε`` 开方放大成 ``√(2ε)``（1e-8 量级的假误差），而且 ``atan2``
+    在 0 与 π 附近都稳定。深度用 ``‖q‖·cos`` 即 ``q·d``，为正说明点在相机前方。
+    """
+    q = points3d @ rot.T + tvec
+    nq = np.linalg.norm(q, axis=1)
+    qhat = q / np.maximum(nq, 1e-30)[:, None]
+    cross = np.linalg.norm(np.cross(qhat, bearings), axis=1)
+    dot = np.einsum("ij,ij->i", qhat, bearings)
+    angles = np.arctan2(cross, dot)
+    depths = nq * dot
+    return angles, depths
+
+
+def _quadratic_real_roots(a: float, b: float, c: float) -> list[float]:
+    """实系数二次方程 ``a x² + b x + c = 0`` 的实根（数值稳定形式）。
+
+    ``a≈0`` 时退化成一次方程。求根用韦达形式 ``q = −½(b + sign(b)√Δ)``，
+    两根为 ``q/a`` 与 ``c/q``：直接算 ``(−b ± √Δ)/(2a)`` 在 ``b`` 与 ``√Δ``
+    量级接近时会发生相消，小根的有效数字丢光。
+    """
+    scale = max(abs(a), abs(b), abs(c), 1e-300)
+    if abs(a) <= 1e-14 * scale:
+        if abs(b) <= 1e-14 * scale:
+            return []
+        return [-c / b]
+    disc = b * b - 4.0 * a * c
+    if disc < -1e-10 * max(b * b, abs(4.0 * a * c), 1e-300):
+        return []
+    root_disc = float(np.sqrt(max(disc, 0.0)))
+    q = -0.5 * (b + (root_disc if b >= 0.0 else -root_disc))
+    if q == 0.0:
+        return [0.0]
+    r1 = q / a
+    r2 = c / q
+    if abs(r1 - r2) <= 1e-12 * max(1.0, abs(r1), abs(r2)):
+        return [r1]
+    return [r1, r2]
+
+
+def _axis_rotation_angle(rot: np.ndarray, u: np.ndarray) -> float:
+    """把旋转 ``rot`` 投影到"绕 ``u`` 的旋转"这一维族上的转角 θ。
+
+    取的是测地意义下离 ``rot`` 最近的 ``Rot(u,θ)``（最大化 ``tr(Rot(u,θ)ᵀ rot)``）：
+    记 ``M = rot``，最优解满足 ``tan(θ/2) = u·vee(M−Mᵀ) / (1 + tr M)``，
+    即 ``θ = 2·atan2(u·vee(M−Mᵀ), 1+tr M)``；对 ``M = Rot(u,θ₀)`` 精确还原 θ₀。
+    写成 ``atan2`` 而不是 ``arccos((tr−1)/2)``，避免 0/π 附近的开方放大。
+    """
+    m = np.asarray(rot, dtype=np.float64).reshape(3, 3)
+    skew = np.array([m[2, 1] - m[1, 2], m[0, 2] - m[2, 0], m[1, 0] - m[0, 1]])
+    return float(2.0 * np.arctan2(float(u @ skew), 1.0 + float(np.trace(m))))
+
+
+def pnp_known_axis(
+    points3d: np.ndarray,
+    bearings: np.ndarray,
+    world_dir: np.ndarray,
+    cam_dir: np.ndarray,
+    eps: float = 1e-10,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """已知旋转轴的 2 点 PnP（P2P，重力 / IMU 先验）：一对点给出位姿候选。
+
+    先验：世界方向 ``w`` 在相机系里指向 ``c``，即 ``R w = c``。满足它的旋转是
+    绕 ``c`` 的一维族 ``R = Rot(c,θ) R0``（``R0`` 把 ``w`` 转到 ``c``），于是
+    未知量只剩 4 个（θ 与 ``t``），两个对应点（各 2 个约束）就是**最小配置**，
+    RANSAC 采样成本从 P3P 的 ``w³`` 降到 ``w²``。
+
+    推导：记 ``Y_i = R0 X_i``，``a_i = c·d_i``，``k = c·(Y_0 − Y_1)``。两点给出
+
+    .. math::
+
+        s_0 d_0 - s_1 d_1 = \\mathrm{Rot}(c,\\theta)(Y_0 - Y_1)
+
+    * 向 ``c`` 投影（旋转不改 ``c`` 分量）→ 深度的**线性方程**
+      ``a_0 s_0 − a_1 s_1 = k``；
+    * 两边取模 → 深度的二次方程 ``s_0² + s_1² − 2(d_0·d_1)s_0s_1 = ‖Y_0−Y_1‖²``。
+
+    线性式代进二次式就是一个关于其中一个深度的一元二次方程（≤2 个正根）。
+    每个根给出 ``Rot(c,θ)(Y_0−Y_1) = s_0d_0 − s_1d_1``，去掉 ``c`` 分量后是
+    平面内的二维旋转，``θ = atan2(q·(c×p), q·p)``，最后 ``t = s_0 d_0 − R X_0``。
+
+    Args:
+        points3d: ``(2, 3)`` 世界坐标，两点不能重合。
+        bearings: ``(2, 3)`` 对应的相机射线方向（非零即可，函数内会归一化）。
+        world_dir: ``(3,)`` 世界系里的已知方向（如重力方向在世界的表示）。
+        cam_dir: ``(3,)`` 该方向在相机系中的方向（如 IMU 测得的重力方向）。
+
+    Returns:
+        ``(R, t)`` 列表，长度 0–2（随机构型约一半有两个正深度解）。
+        需要第 3 个点或 RANSAC 才能在这 1–2 个候选里分出真假。
+    """
+    x = np.asarray(points3d, dtype=np.float64).reshape(-1, 3)
+    d = np.asarray(bearings, dtype=np.float64).reshape(-1, 3)
+    if x.shape[0] != 2 or d.shape[0] != 2:
+        raise ValueError("pnp_known_axis 需要恰好 2 个三维点与 2 条射线")
+    if not (np.all(np.isfinite(x)) and np.all(np.isfinite(d))):
+        raise ValueError("points3d / bearings 必须有限")
+    u, r0 = _prior_frame(world_dir, cam_dir)
+    dn = np.linalg.norm(d, axis=1, keepdims=True)
+    if np.any(dn < eps):
+        raise ValueError("射线方向不能为零向量")
+    d = d / dn
+
+    length = float(np.linalg.norm(x[0] - x[1]))
+    if length < eps:
+        raise ValueError("pnp_known_axis 的两点不能重合")
+    y = x @ r0.T
+    dy = y[0] - y[1]
+    n2 = float(dy @ dy)                       # = length²（R0 保长度）
+
+    k = float(u @ dy)                         # c·(Y0 − Y1)
+    a0 = float(u @ d[0])                      # c·d0
+    a1 = float(u @ d[1])                      # c·d1
+    c01 = float(d[0] @ d[1])
+
+    # 两条射线都垂直于旋转轴时，线性方程退化成 0 = k，深度不可定 → 无解/退化
+    if max(abs(a0), abs(a1)) < 1e-12:
+        return []
+
+    # 线性式 a0 s0 − a1 s1 = k：选 |a| 大的那个深度当主元（数值稳定）
+    aq = a0 * a0 + a1 * a1 - 2.0 * c01 * a0 * a1
+    if abs(a1) >= abs(a0):
+        # s1 = (a0 s0 − k)/a1 代入二次式
+        bq = 2.0 * k * (c01 * a1 - a0)
+        cq = k * k - n2 * a1 * a1
+        pairs = [(s0, (a0 * s0 - k) / a1) for s0 in _quadratic_real_roots(aq, bq, cq)]
+    else:
+        # s0 = (k + a1 s1)/a0 代入二次式
+        bq = 2.0 * k * (a1 - c01 * a0)
+        cq = k * k - n2 * a0 * a0
+        pairs = [((k + a1 * s1) / a0, s1) for s1 in _quadratic_real_roots(aq, bq, cq)]
+
+    # ΔY 去掉 c 分量后的部分；ΔY ∥ c 时绕 c 旋转不改变 ΔY，θ 不可观
+    p = dy - k * u
+    p2 = float(p @ p)
+    if p2 < 1e-24 * max(1.0, n2):
+        return []
+
+    solutions: list[tuple[np.ndarray, np.ndarray]] = []
+    for s0, s1 in pairs:
+        if not (np.isfinite(s0) and np.isfinite(s1)):
+            continue
+        if s0 <= 0.0 or s1 <= 0.0:           # 点在相机后方，不是物理解
+            continue
+        qv = (s0 * d[0] - s1 * d[1]) - k * u
+        # 模长一致性检查：线性式保证 c 分量一致，模一致等价于垂直分量模一致
+        if abs(float(qv @ qv) - p2) > 1e-6 * max(1.0, p2):
+            continue
+        theta = float(np.arctan2(float(qv @ np.cross(u, p)), float(qv @ p)))
+        rot = rodrigues(u * theta) @ r0
+        tvec = s0 * d[0] - rot @ x[0]
+        # 回代两个原始约束（防御数值上混进来的伪根）
+        ang, depth = _bearing_errors(rot, tvec, x, d)
+        if np.any(ang > 1e-5) or np.any(depth <= 0.0):
+            continue
+        # 重根 / 数值重根只留一个
+        if any(
+            np.allclose(rot, prev_r, atol=1e-7) and np.allclose(tvec, prev_t, atol=1e-7)
+            for prev_r, prev_t in solutions
+        ):
+            continue
+        solutions.append((rot, tvec))
+    return solutions
+
+
+def pnp_known_axis_refine(
+    points3d: np.ndarray,
+    bearings: np.ndarray,
+    world_dir: np.ndarray,
+    cam_dir: np.ndarray,
+    rot: np.ndarray,
+    tvec: np.ndarray,
+    iters: int = 30,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """已知轴 P2P 的 LM 精化：只在 ``R = Rot(c,θ) R0`` 这一维旋转族里优化。
+
+    参数 4 维 ``(θ, t_x, t_y, t_z)``，所以无论多少点都只优化 4 个量（P3P 的普通
+    LM 优化 6 个）。初始转角取输入旋转在约束族上的测地投影（``_axis_rotation_angle``），
+    因此**任意**初始旋转（包括 P3P / EPnP 的 6 自由度解）都可以当起点；先验约束
+    在这里是硬约束，精化不会离开 ``R w = c``。
+
+    残差用单位化视线在观测射线法平面上的投影 ``e_i = (I − d_i d_iᵀ) q̂_i``
+    （每点 3 个分量、只有 2 个独立），``‖e_i‖ = sin(角误差) ≈ 角误差``。
+
+    Returns:
+        ``(R, t, rms)``，``rms`` 为角误差均方根（弧度）。
+    """
+    x = np.asarray(points3d, dtype=np.float64).reshape(-1, 3)
+    d = np.asarray(bearings, dtype=np.float64).reshape(-1, 3)
+    if x.shape[0] != d.shape[0]:
+        raise ValueError("points3d / bearings 数量不一致")
+    if x.shape[0] == 0:
+        raise ValueError("至少需要 1 个对应点")
+    dn = np.linalg.norm(d, axis=1, keepdims=True)
+    if np.any(dn < 1e-12):
+        raise ValueError("射线方向不能为零向量")
+    d = d / dn
+    u, r0 = _prior_frame(world_dir, cam_dir)
+    r_in = np.asarray(rot, dtype=np.float64).reshape(3, 3)
+    theta0 = _axis_rotation_angle(r_in @ r0.T, u)
+    t0 = np.asarray(tvec, dtype=np.float64).reshape(3)
+    proj = np.eye(3)[None, :, :] - d[:, :, None] * d[:, None, :]   # 每点 (I − ddᵀ)
+
+    def residuals(params: np.ndarray) -> np.ndarray:
+        rmat = rodrigues(u * params[0]) @ r0
+        q = x @ rmat.T + params[1:4]
+        nq = np.linalg.norm(q, axis=1, keepdims=True)
+        qhat = q / np.maximum(nq, 1e-30)
+        return np.einsum("nij,nj->ni", proj, qhat).ravel()
+
+    params = _levenberg_marquardt(residuals, np.concatenate([[theta0], t0]), iters=iters)
+    rot_out = rodrigues(u * params[0]) @ r0
+    t_out = params[1:4].copy()
+    ang, _depth = _bearing_errors(rot_out, t_out, x, d)
+    return rot_out, t_out, float(np.sqrt(np.mean(ang * ang)))
+
+
+def pnp_known_axis_ransac(
+    points3d: np.ndarray,
+    bearings: np.ndarray,
+    world_dir: np.ndarray,
+    cam_dir: np.ndarray,
+    threshold: float = 0.01,
+    max_iters: int = 1000,
+    confidence: float = 0.999,
+    seed: int = 0,
+    min_inliers: int = 4,
+    refine: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """已知轴 2 点 PnP 的 RANSAC：2 点采样（``w²``）+ 角误差内点 + 4 维 LM。
+
+    每对采样点由 ``pnp_known_axis`` 给出 1–2 个候选，内点判据是**角误差**
+    ``angle(q̂, d) < threshold``（弧度）且点在相机前方；迭代次数按 ``w²`` 自适应。
+    先验方向是硬约束，所以阈值要同时容得下测量噪声与先验本身的误差。
+
+    Args:
+        threshold: 角误差阈值（弧度）。2 px @ f=800 约为 2.5e-3 rad。
+        refine: 是否在内点上做约束 LM 精化（``pnp_known_axis_refine``）。
+
+    Returns:
+        ``(R, t, inlier_mask, rms)``；``rms`` 为内点角误差的均方根（弧度）。
+        找不到 ≥ ``min_inliers`` 的模型时返回单位阵、零平移、全零掩码与 ``inf``。
+    """
+    x = np.asarray(points3d, dtype=np.float64).reshape(-1, 3)
+    d = np.asarray(bearings, dtype=np.float64).reshape(-1, 3)
+    if x.shape[0] != d.shape[0]:
+        raise ValueError("points3d / bearings 数量不一致")
+    if threshold <= 0.0:
+        raise ValueError("threshold 必须为正")
+    if max_iters < 1 or min_inliers < 3:
+        raise ValueError("max_iters 至少 1，min_inliers 至少 3")
+    dn = np.linalg.norm(d, axis=1, keepdims=True)
+    if np.any(dn < 1e-12):
+        raise ValueError("射线方向不能为零向量")
+    d = d / dn
+    _prior_frame(world_dir, cam_dir)          # 提前校验先验向量
+    n = x.shape[0]
+    if n < max(2, min_inliers):
+        raise ValueError("已知轴 RANSAC 至少需要 max(2, min_inliers) 个对应点")
+
+    rng = np.random.default_rng(seed)
+    best_mask = np.zeros(n, dtype=bool)
+    best_count = 0
+    best_pose: tuple[np.ndarray, np.ndarray] | None = None
+
+    iters = max_iters
+    i = 0
+    while i < iters and i < max_iters:
+        idx = rng.choice(n, size=2, replace=False)
+        try:
+            poses = pnp_known_axis(x[idx], d[idx], world_dir, cam_dir)
+        except ValueError:                    # 两点重合等退化配置
+            poses = []
+        i += 1
+        for rot, tvec in poses:
+            ang, depth = _bearing_errors(rot, tvec, x, d)
+            mask = (ang < threshold) & (depth > 0.0)
+            count = int(mask.sum())
+            if count > best_count:
+                best_count, best_mask, best_pose = count, mask, (rot, tvec)
+                iters = _adaptive_iters(
+                    count / n, sample_size=2, confidence=confidence, limit=max_iters
+                )
+
+    if best_pose is None or best_count < min_inliers:
+        return np.eye(3), np.zeros(3), np.zeros(n, dtype=bool), float("inf")
+
+    rot, tvec = best_pose
+    if refine:
+        rot, tvec, _rms = pnp_known_axis_refine(
+            x[best_mask], d[best_mask], world_dir, cam_dir, rot, tvec
+        )
+    ang, depth = _bearing_errors(rot, tvec, x, d)
+    mask = (ang < threshold) & (depth > 0.0)
+    # 内点集变了 → 用新内点再精化一次，让位姿与内点判据自洽
+    if refine and mask.sum() >= min_inliers and not np.array_equal(mask, best_mask):
+        rot, tvec, _rms = pnp_known_axis_refine(
+            x[mask], d[mask], world_dir, cam_dir, rot, tvec
+        )
+        ang, depth = _bearing_errors(rot, tvec, x, d)
+        mask = (ang < threshold) & (depth > 0.0)
+    if not mask.any():
+        return rot, tvec, mask, float("inf")
+    rms = float(np.sqrt(np.mean(ang[mask] ** 2)))
     return rot, tvec, mask, rms

@@ -45,7 +45,7 @@
 | **角点检测** | `vision.corners` | Harris / Shi-Tomasi、X 角点四象限校验、**亚像素精化（梯度正交）** |
 | **相机标定** | `projects/camera_calib` | 归一化 DLT 单应、张正友内参、LM 重投影优化、去畸变 |
 | **多视图几何** | `vision.geometry` | 归一化 8 点法、本质矩阵分解、三角化、PnP（DLT/LM/RANSAC）、立体矫正、AX=XB |
-| **最小配置求解器** | `vision.minimal_solvers` | **5 点法本质矩阵**（10 阶 action matrix）、**P3P**（Grunert 四次多项式）、**EPnP**（4 个控制点 + O(n) 零空间 + 批量 GN）、**广义相机 gP3P**（非共点射线 + 消元到 8 次多项式 + RANSAC） |
+| **最小配置求解器** | `vision.minimal_solvers` | **5 点法本质矩阵**（10 阶 action matrix）、**P3P**（Grunert 四次多项式）、**EPnP**（4 个控制点 + O(n) 零空间 + 批量 GN）、**广义相机 gP3P**（非共点射线 + 消元到 8 次多项式 + RANSAC）、**已知旋转轴 2 点 PnP**（重力先验 `R w = c` + 深度线性/二次方程 + RANSAC） |
 | **光束法平差与 SfM** | `vision.sfm` | **Schur 补 LM + 解析 Jacobian + Huber IRLS**、多视图三角化、Umeyama 相似对齐、**增量式 SfM**（5 点法初始化 + P3P 注册 + 联合 BA） |
 | **Hough 变换** | `vision.hough` | 直线投票、**圆检测（含梯度约束）**、峰值提取、线段还原 |
 | **模板匹配** | `vision.matching` | NCC 响应图（FFT / 直接卷积双路径）、多尺度、峰值抑制 |
@@ -66,7 +66,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（334 个用例）
+# 跑测试（349 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 # CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
@@ -131,7 +131,7 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | [`motion_detect/demo_deepsort`](projects/motion_detect/demo_deepsort.py) | 目标在遮挡期间**减速**，位置线索完全失效 | 遮挡 24 帧后 **IDSW 1→0**（IoU 与 SORT 各断 1 次） | 纯 IoU 关联、SORT（无外观特征） |
 | [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px） |
 | [`pose_estimate`](projects/pose_estimate/) | 两视图相对位姿、已知三维点的绝对位姿、相机与机械臂的外参 | 位姿旋转误差 **0.03°**（0.5 px 噪声）、三角化 PSNR 级精度、双目矫正行坐标差 **1.7e-13 px**、手眼 **0.25°/1.6 mm** | 未归一化 8 点法（2 px 噪声下旋转差 4.6 倍）、纯 DLT（噪声下差一个量级）、无 RANSAC（30% 外点直接崩） |
-| [`minimal_solver`](projects/minimal_solver/) | 误匹配多时把 RANSAC 采样点数从 8/6 压到 5/4/3；内点够多时换 EPnP 用全部点平均噪声；非共点射线（多相机 rig）怎么用 3 点定位姿 | 5 点法 E 误差 **2.6e-14**、P3P 旋转误差 **6.8e-08°**、EPnP 无噪声 **1e-11°**；**外点 70% 时 8 点法崩（113°）、5 点法仍 0.19°；外点 70% 时 6 点 DLT 崩（162°）、P3P 仍 0.000°**；EPnP 1 px 噪声下 **4 点 0.64° → 200 点 0.039°**；gP3P 3 条非共点射线无噪声旋转误差 **2.9e-13°**，RANSAC 外点 60% 仍 **0.13°** | 8 点法 / 6 点 DLT（采样成本 w⁸ / w⁶）；EPnP 的外点 ≥70% 档不如 P3P；把非共点射线当中心相机（垂距 0.55 vs 1e-16） |
+| [`minimal_solver`](projects/minimal_solver/) | 误匹配多时把 RANSAC 采样点数从 8/6 压到 5/4/3；内点够多时换 EPnP 用全部点平均噪声；非共点射线（多相机 rig）怎么用 3 点定位姿；有重力先验时怎么用 **2 点**定位姿 | 5 点法 E 误差 **2.6e-14**、P3P 旋转误差 **6.8e-08°**、EPnP 无噪声 **1e-11°**；**外点 70% 时 8 点法崩（113°）、5 点法仍 0.19°；外点 70% 时 6 点 DLT 崩（162°）、P3P 仍 0.000°**；EPnP 1 px 噪声下 **4 点 0.64° → 200 点 0.039°**；gP3P 3 条非共点射线无噪声旋转误差 **2.9e-13°**，RANSAC 外点 60% 仍 **0.13°**；已知轴 P2P 无噪声候选 **1e-11°**、P3P 4 解按先验筛后只剩真解（先验角 8e-12° vs 32–60°）、RANSAC 外点 70% **0.06° / 28 ms**（P3P 0.24° / 124 ms） | 8 点法 / 6 点 DLT（采样成本 w⁸ / w⁶）；EPnP 的外点 ≥70% 档不如 P3P；把非共点射线当中心相机（垂距 0.55 vs 1e-16）；把先验当硬约束、先验偏 2° 时位姿也偏 2.0°（P3P 仍 0.19°） |
 | [`sfm`](projects/sfm/) | 多视图位姿与结构各自局部估计、误差互相累积；缺观测与粗差下怎么联合优化 | BA 无噪声扰动 **cost 1.5e5 → 7e-21（10 轮）**、位姿误差 **1.4e-10°**；增量式 SfM（0.5 px 噪声，6 相机×200 点，5 种子）加 BA：**重投影 0.745→0.607 px、旋转 0.21°→0.13°、点 0.0149→0.0108**；无噪声 SfM 拍到机器精度；10% 40 px 粗差下线性 **3.4°**、Huber δ=2 **1.16°**、剔除后 **0.32°** | 不加 BA 的增量式 SfM；线性最小二乘 vs Huber IRLS；缺失观测 0~50% 对照 |
 
 ```bash
@@ -142,7 +142,7 @@ python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹
 python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 去畸变
 python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
-python projects/minimal_solver/demo.py     # 5 点法 / P3P / EPnP / gP3P + 采样成本与全点平均对照
+python projects/minimal_solver/demo.py     # 5 点法 / P3P / EPnP / gP3P / 已知轴 P2P + 采样成本与全点平均对照
 python projects/sfm/demo.py                # BA 收敛 / 加不加 BA / 噪声与相机数 / 缺失观测 / Huber
 ```
 
@@ -158,7 +158,7 @@ cv-toolbox/
 │   │   ├── edges.py        Sobel / Canny（含 Otsu 自动阈值）/ LoG
 │   │   ├── corners.py      Harris / Shi-Tomasi + X 角点校验 + 亚像素精化
 │   │   ├── geometry.py     基础/本质矩阵、三角化、PnP、立体矫正、手眼标定
-│   │   ├── minimal_solvers.py 5 点法本质矩阵、P3P、EPnP、广义相机 gP3P（最小配置求解器）
+│   │   ├── minimal_solvers.py 5 点法本质矩阵、P3P、EPnP、广义相机 gP3P、已知旋转轴 P2P（最小配置求解器）
 │   │   ├── sfm.py          光束法平差（Schur 补 LM）、多视图三角化、增量式 SfM
 │   │   ├── hough.py        Hough 直线 + 圆检测
 │   │   ├── matching.py     NCC 模板匹配（FFT/直接双路径）+ 多尺度
@@ -185,12 +185,12 @@ cv-toolbox/
 │   ├── pose_estimate/      多视图几何：对极约束 + PnP + 立体测距 + 手眼标定
 │   │   ├── scene.py          带真值的合成场景（两视图 / 深度层 / AX=XB）
 │   │   └── demo.py           六节演示（每节都有真值指标与对照方法）
-│   ├── minimal_solver/     最小配置求解器：5 点法 + P3P + EPnP + gP3P
-│   │   └── demo.py           七节演示（采样成本 / 四解歧义 / 外点率扫描 / EPnP / gP3P）
+│   ├── minimal_solver/     最小配置求解器：5 点法 + P3P + EPnP + gP3P + 已知轴 P2P
+│   │   └── demo.py           八节演示（采样成本 / 四解歧义 / 外点率扫描 / EPnP / gP3P / 已知轴 P2P）
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 334 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解、SfM 断言）
+├── tests/                # 349 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解、SfM 断言）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -324,18 +324,20 @@ Canny 四步齐全：高斯平滑 → Sobel 梯度 → 沿梯度方向的非极�
 这在数据干净时很划算，但 RANSAC 的迭代次数是 `N = log(1−p) / log(1−wᵏ)`，
 `k` 是采样点数。外点一多，`wᵏ` 就掉到地板上：
 
-| 内点率 w | 8 点法 | 6 点 DLT | 5 点法 | 4 点 EPnP | 3 点 P3P |
-|---:|---:|---:|---:|---:|---:|
-| 0.9 | 13 | 10 | 8 | 7 | 6 |
-| 0.7 | 117 | 56 | 38 | 26 | 17 |
-| 0.5 | 1,765 | 439 | 218 | 107 | 52 |
-| 0.3 | 105,282 | 9,473 | 2,840 | 850 | 253 |
-| 0.2 | 2,698,339 | 107,931 | 21,584 | 4,314 | 861 |
+| 内点率 w | 8 点法 | 6 点 DLT | 5 点法 | 4 点 EPnP | 3 点 P3P | 2 点已知轴 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.9 | 13 | 10 | 8 | 7 | 6 | 5 |
+| 0.7 | 117 | 56 | 38 | 26 | 17 | 11 |
+| 0.5 | 1,765 | 439 | 218 | 107 | 52 | 25 |
+| 0.3 | 105,282 | 9,473 | 2,840 | 850 | 253 | 74 |
+| 0.2 | 2,698,339 | 107,931 | 21,584 | 4,314 | 861 | 170 |
 
-（99.9% 置信度所需的采样次数。`k` 每减 1，成本乘一个 `1/w`。）
+（99.9% 置信度所需的采样次数。`k` 每减 1，成本乘一个 `1/w`。最后一列需要已知旋转轴
+先验 `R w = c`，位姿从 6 自由度降到 4 自由度。）
 
 最小配置点数由**自由度**决定：`E` 去掉尺度是 5 自由度 → 5 点刚好；位姿 6 自由度、
-每点 2 个约束 → 3 点刚好。恰好在最小配置上求解就绕不开多项式方程组：
+每点 2 个约束 → 3 点刚好；给了旋转轴先验后位姿只剩 4 自由度 → 2 点刚好。
+恰好在最小配置上求解就绕不开多项式方程组：
 
 | 方法 | 函数 | 数学核心 |
 |---|---|---|
@@ -343,6 +345,7 @@ Canny 四步齐全：高斯平滑 → Sobel 梯度 → 沿梯度方向的非极�
 | P3P | `p3p` / `bearings_from_pixels` | 三个深度 `s₁,s₂,s₃`，令 `u=s₂/s₁, v=s₃/s₁`，消元得 `u=N(v)/D(v)`，乘 `D²` 得 `v` 的**四次多项式**，最多 4 个实根 |
 | EPnP | `epnp`（也可作 `pnp_ransac(solver="epnp")`） | **4 点起、O(n)**：点云压缩成 4 个控制点（质心 + 三个主轴），未知量只有控制点的 12 个相机坐标；`2n×12` 线性系统取 4 维零空间 `c=β₁v₁+…+β₄v₄`；6 个控制点距离约束给 6 个关于 β 的二次方程，用单项式线性化初值 + 4 维阻尼 Gauss–Newton 精化 |
 | 广义相机 gP3P | `gp3p` / `gpnp_refine` / `gpnp_ransac` | 每条观测有自己的射线原点 `R X_i + t = o_i + s_i d_i`；3 个距离约束是 3 个二次方程；消元成 8 次一元多项式求根，最多 8 组解；3 点采样 RANSAC + 垂距 LM |
+| 已知旋转轴 P2P | `pnp_known_axis` / `pnp_known_axis_refine` / `pnp_known_axis_ransac` | 先验 `R w = c` → `R = Rot(c,θ) R0`，只剩 θ 与 t（4 自由度）；两点投影到 c 得**深度线性方程** `(c·d₀)s₀ − (c·d₁)s₁ = c·(Y₀−Y₁)`，配二次方程 `‖s₀d₀−s₁d₁‖² = ‖Y₀−Y₁‖²` 得 ≤2 组正深度解；2 点采样 RANSAC + 4 维约束 LM |
 
 三处只有推导清楚才不会写错的地方：
 
@@ -482,6 +485,72 @@ P3P（原点填 0）也能解出 2 组，但对真实射线的最好垂距是 **
 | 40% | 0.103 | 0.0065 | 48 | 0.0156 | 25 |
 | 50% | 0.081 | 0.0026 | 40 | 0.0130 | 44 |
 | 60% | 0.132 | 0.0082 | 32 | 0.0123 | 80 |
+
+#### 已知旋转轴（重力先验）的 2 点 PnP：把先验写进方程，而不是事后筛
+
+P3P 的四解只能靠第 4 个点或 RANSAC 打分来分。手机、无人机、车载相机上还有一类
+更便宜的信息：IMU 给出的重力方向。先验写成
+
+.. math::
+
+    R w = c
+
+（`w` 是世界系里的“上”方向，`c` 是它在相机系里的方向）。满足它的旋转构成绕 `c`
+的一维族 `R = Rot(c,θ) R0`（`R0` 是任一满足 `R0 w = c` 的基准旋转），位姿只剩
+4 个自由度：转角 `θ` 与平移 `t`。每个对应点给 2 个约束 → **2 个点就是最小配置**，
+RANSAC 采样成本从 P3P 的 `w³` 变成 `w²`。
+
+记 `Y_i = R0 X_i`、`a_i = c·d_i`、`k = c·(Y₀−Y₁)`，两点的观测满足
+
+.. math::
+
+    s_0 d_0 - s_1 d_1 = \\mathrm{Rot}(c,\\theta)(Y_0 - Y_1)
+
+* 两边向 `c` 投影（绕 `c` 的旋转不改 `c` 分量）：`a₀ s₀ − a₁ s₁ = k` —— **深度线性方程**；
+* 两边取模：`s₀² + s₁² − 2(d₀·d₁) s₀ s₁ = ‖Y₀−Y₁‖²` —— 深度二次方程。
+
+线性式代进二次式，就是一个关于其中一个深度的一元二次方程（≤2 个正根）。每个根
+给出 `Rot(c,θ)(Y₀−Y₁) = s₀d₀ − s₁d₁`；去掉 `c` 分量后是平面内二维旋转，
+`θ = atan2(q·(c×p), q·p)`，`t = s₀d₀ − R X₀`。整个求解只有一次 2 次求根，比 P3P 的
+四次多项式简单得多。
+
+四处容易写错 / 需要想清楚的：
+
+- **先验是硬约束，误差按 1:1 进位姿**。`R = Rot(c,θ) R0` 里没有别的自由度能吸收
+  `c` 的偏差。demo 实测（先验偏 Δ，10 组种子的中位数）：Δ=0.5° → 0.51°、2° → 2.02°、
+  5° → 5.05°、10° → 10.24°，而同一批数据上 P3P 稳定在 **0.19°**。它适合 IMU 准
+  （约 0.1–0.5°）的平台；不确定时要把 Δ 算进 RANSAC 阈值，或退回 P3P。
+- **两个点仍然不唯一**：随机 2 点配置里约 4 成有 2 组正深度解（demo 里两组候选对
+  两个点都是机器精度，第 3 个点的角误差 6e-13° vs 6.0°）。所以 `pnp_known_axis`
+  也只返回候选列表，要与 RANSAC / 第 3 点配合。
+- **反向先验（`c = −w`）不是奇异点**：`_rotation_between` 在 `a·b = −1` 时任取
+  一条垂直轴转 180° 作 `R0`；基准的任意性被后面求出的 θ 吸收，解集不受影响。
+- **约束精化的旋转必须投到一维族上**：给任意初始旋转 `R`（比如 P3P 的 6 自由度解），
+  取测地意义下最近的 `Rot(c,θ)`：`M = R R0ᵀ`，`θ = 2·atan2(c·vee(M−Mᵀ), 1+tr M)`
+  （对 `Rot(c,θ₀)` 精确还原 θ₀）。之后 LM 只优化 `(θ, t_x, t_y, t_z)` 4 个量，
+  残差是 `(I−ddᵀ)q̂`（量级 = 角误差），因此 `rms` 的单位是弧度。
+
+demo 实测（`projects/minimal_solver/demo.py` 第八节）：
+
+* 2 个无噪声点 → 2 组候选（旋转误差 6.9e-12° / 28.0°），两组都精确满足先验
+  （先验角 ~1e-15°）与两点射线约束（角残差 ~1e-13°）；第 3 点把第二组排除（6.0°）。
+* 同一批 3 点交给 P3P → 4 组解；按先验角 `angle(Rw, c)` 筛：真解 **8.3e-12°**，
+  其余 38.4° / 59.6° / 32.0° → 有先验时第 4 个点都不需要（先验就是消歧器）。
+* RANSAC 对照（60 点、0.25° 角噪声、同批外点，阈值 0.01 rad ≈ 8 px @ f=800）：
+
+| 外点率 | P2P 旋转/° | P2P 内点 | P2P 耗时/ms | P3P 旋转/° | P3P 内点 | P3P 耗时/ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0% | 0.0354 | 59 | 8.3 | 0.0592 | 59 | 10.5 |
+| 20% | 0.1163 | 47 | 11.8 | 0.1407 | 47 | 12.2 |
+| 40% | 0.0997 | 35 | 8.7 | 0.2306 | 36 | 23.5 |
+| 50% | 0.1408 | 30 | 10.2 | 0.1330 | 29 | 39.1 |
+| 60% | 0.0974 | 24 | 22.4 | 0.1372 | 24 | 59.3 |
+| 70% | 0.0610 | 18 | 27.6 | 0.2416 | 18 | 124.4 |
+
+先验准的时候它两头都赢：采样从 `w³` 降到 `w²`（外点 70% 的解析迭代 253 → 74 次，
+实测耗时 124 → 28 ms），而且旋转被限制在 1 维族里、少 2 个自由度，精度在多数档
+也更好（0.035° vs 0.059°）。代价就是上面那条硬约束——先验不准时它会把误差
+原样吃进位姿。
 
 ### 光束法平差与增量式 SfM `vision.sfm`
 
@@ -624,11 +693,14 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
   且没有做外观/位置的 λ 加权混合代价。
 - **单目尺度不可观**：从 `E` 恢复的 `t` 只有方向（单位向量），平移的真实长度必须靠
   已知基线或外部测距给出。三角化与 PnP 的尺度则依赖 `K` 的准确度。
-- **最小配置求解器缺两块**：广义相机绝对位姿已补上 `gp3p`（3 条非共点射线、最多
-  8 组解）与 `gpnp_ransac`，但广义相机**相对位姿**的 6 点法（Stewénius 等 64 解）仍
-  未实现。P3P 的四解 / gP3P 的多解消歧仍只靠“更多点（第 4 点）+ RANSAC 打分”，
-  没有实现基于已知重力/旋转轴先验的解析消歧。`gp3p` 的消元假设一般位置配置：
-  射线近似退化或世界点接近共线时 `A(s₀)≈0` 的根会被跳过；`gpnp_ransac` 的阈值是
+- **最小配置求解器的边界**：广义相机绝对位姿有 `gp3p`（3 条非共点射线、最多 8 组解）
+  与 `gpnp_ransac`，但广义相机**相对位姿**的 6 点法（Stewénius 等 64 解）仍未实现。
+  无先验时 P3P / gP3P 的多解歧义仍靠“更多点 + RANSAC 打分”；有旋转轴先验时可用
+  `pnp_known_axis`（先验写进方程、2 点即最小配置），或拿 `angle(Rw, c)` 筛 P3P 的解，
+  但先验是硬约束、误差按 1:1 进位姿（先验偏 2° 时位姿也偏 2.0°，P3P 仍 0.19°），
+  只适合 IMU 较准（约 0.1–0.5°）的场景；`pnp_known_axis_ransac` 的阈值是**角误差**
+  （弧度）且精化用数值 Jacobian 的 4 维 LM。`gp3p` 的消元假设一般位置配置：射线
+  近似退化或世界点接近共线时 `A(s₀)≈0` 的根会被跳过；`gpnp_ransac` 的阈值是
   **垂距**（与场景同单位），换到未知尺度场景时需按场景/焦距换算，且目前没有解析
   Jacobian（用数值 Jacobian 的通用 LM）。EPnP 的 β 求解用近似初值 + 批量
   Gauss–Newton 而非解析消元，在 4 点最小样本且噪声大时可能漏掉真实盆地（1 px 噪声
@@ -662,7 +734,8 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - [x] 加 5 点法（Nistér）与 P3P，把高外点率下的采样成本降下来
 - [x] 加 EPnP（4 点、O(n) 的 PnP），内点够多时用全点平均噪声
 - [x] 广义相机 gP3P（3 条非共点射线）+ `gpnp_ransac`（3 点采样 + 垂距内点 + LM）
-- [ ] 给 P3P 做基于先验的解析消歧，并加广义相机 6 点相对位姿
+- [x] 给 P3P 做基于重力/旋转轴先验的消歧，并把最小配置降到 2 点（`pnp_known_axis` + RANSAC）
+- [ ] 广义相机 6 点相对位姿（Stewénius 等 64 解）
 - [x] 光束法平差（BA）+ 增量式 SfM，把多视图位姿与结构联合优化
 - [x] 用外观特征扩展为 DeepSORT（手工 HSV 直方图 + 级联匹配），压 IDSW
 - [ ] 把手工外观特征换成 CNN ReID（128 维），并做外观/位置的 λ 加权的混合代价
@@ -683,7 +756,10 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - Nistér, D. (2004). *An Efficient Solution to the Five-Point Relative Pose Problem.* TPAMI 26(6).
 - Grunert, J. A. (1841). *Das Pothenotische Problem in erweiterter Gestalt.*
 - Haralick, R. M. et al. (1994). *Review and Analysis of Solutions of the Three Point Perspective Pose Estimation Problem.* IJCV 13(3).
-- Banno, A. (2021). *A P3P Problem Solver for Pose Estimation with Ambiguity.*
+- Banno, A. (2018). *A P3P Problem Solver Representing All Parameters as a Linear Combination.* Image and Vision Computing 70, 55–62.
+- Kukelova, Z., Bujnak, M., & Pajdla, T. (2011). *Closed-form Solutions to the Minimal Absolute Pose Problems with Known Vertical Direction.* ACCV 2010, LNCS 6493.
+- Sweeney, C., Flynn, J., Nuernberger, B., Turk, M., & Höllerer, T. (2015). *Efficient Computation of Absolute Pose for Gravity-Aware Augmented Reality.* ISMAR.
+- Li, B., Shang, Y., Guan, B., & Li, Y. (2023). *A Generalized 2-Point Solution for Absolute Camera Pose With Known Rotation Axis.* IEEE Access 11.
 - Lepetit, V., Moreno-Noguer, F., & Fua, P. (2009). *EPnP: An Accurate O(n) Solution to the PnP Problem.* IJCV 81(2).
 - Kneip, L., Furgale, P., & Siegwart, R. (2013). *Using Multi-camera Systems in Robotics: Efficient Solutions to the NPnP Problem.* ICRA.
 - Stewénius, H., Oskarsson, M., & Åström, K. (2005). *Solutions to Minimal Generalized Relative Pose Problems.*
