@@ -3,7 +3,7 @@
 为什么要有合成数据
 ------------------
 真实标定的问题是"没有真值"——你拿到一组内参，没人能告诉你它偏了多少。
-合成数据可以反过来：先给定 ``K``、``k1/k2`` 和一组位姿，用**精确的相机模型**
+合成数据可以反过来：先给定 ``K``、畸变系数和一组位姿，用**精确的相机模型**
 渲染出照片，于是内参、畸变、角点坐标全部是已知量，标定结果的好坏可以直接量化。
 
 渲染方式：逐像素**逆向光线追踪**
@@ -92,6 +92,7 @@ def sample_poses(
     seed: int = 0,
     max_tilt: float = 32.0,
     coverage: float = 0.62,
+    dist: np.ndarray | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """随机采样 ``n_views`` 个"靶标看得清"的位姿。
 
@@ -108,6 +109,8 @@ def sample_poses(
         seed: 随机种子。
         max_tilt: 每个轴的最大倾角（度）。
         coverage: 靶标在画面中的目标宽度占比。
+        dist: 可选畸变向量；有畸变时用**同一畸变模型**做边界校验，避免角点被
+            桶形/枕形畸变推出画面。
 
     Returns:
         ``[(rvec, tvec), ...]``，每个元素满足 ``X_cam = R(rvec) X + tvec``。
@@ -137,7 +140,7 @@ def sample_poses(
         cam_pos = center + rot.T @ np.array([0.0, 0.0, -d])
         tvec = -rot @ cam_pos
         rvec = _rot_to_vec(rot)
-        proj = project_points(obj, rvec, tvec, k, np.zeros(2))
+        proj = project_points(obj, rvec, tvec, k, dist)
         if (
             proj[:, 0].min() > 6
             and proj[:, 0].max() < w - 6
@@ -179,7 +182,7 @@ def render_checkerboard(
     Args:
         rows / cols / square: 靶标参数（内角点数与方格边长）。
         rvec / tvec: 靶标位姿，``X_cam = R X + t``。
-        k / dist: 内参与 ``(k1, k2)`` 畸变——渲染和标定用的是**同一个模型**。
+        k / dist: 内参与 ``(k1, k2, p1, p2, k3)`` 畸变——渲染和标定用的是**同一个模型**。
         image_size: ``(H, W)``。
         supersample: 每像素子采样数，3 表示 3×3 抗锯齿。
         dark / bright: 黑白格的灰度。
@@ -198,7 +201,7 @@ def render_checkerboard(
     grid_u, grid_v = np.meshgrid(sub, sub_v)
     pixels = np.stack([grid_u.ravel(), grid_v.ravel()], axis=1)
 
-    # ① 带畸变像素 → 无畸变像素（不动点迭代反解）
+    # ① 带畸变像素 → 无畸变像素（牛顿法反解，广角/切向畸变下 15 次内到机器精度）
     ideal = undistort_points(pixels, k, dist, iterations=15)
     # ② 归一化光线
     xn = (ideal[:, 0] - k[0, 2]) / k[0, 0]
@@ -266,7 +269,7 @@ def make_dataset(
     dist = np.array([-0.25, 0.08]) if dist is None else np.asarray(dist)
 
     obj = checkerboard_object_points(rows, cols, square)
-    poses = sample_poses(n_views, rows, cols, square, k, image_size, seed=seed)
+    poses = sample_poses(n_views, rows, cols, square, k, image_size, seed=seed, dist=dist)
     images = []
     corners = []
     for i, (rvec, tvec) in enumerate(poses):

@@ -7,7 +7,7 @@
 * 亚像素精化 → 与渲染时给定的真实角点坐标比；
 * 单应/内参 → 与构造它的解析解比；
 * 去畸变 → 与同一视角、``dist=0`` 渲染出的理想图逐像素比（PSNR）；
-* 标定 → 与已知的 ``K``、``k1/k2`` 比。
+* 标定 → 与已知的 ``K``、``k1/k2``（以及 ``p1/p2/k3``）比。
 
 全部纯 NumPy，不依赖磁盘数据。
 """
@@ -37,6 +37,7 @@ from projects.camera_calib import (
     render_checkerboard,
     rodrigues,
     rot_to_rvec,
+    sample_poses,
     undistort_image,
     undistort_points,
     zhang_intrinsics,
@@ -326,6 +327,120 @@ class TestCalibration(unittest.TestCase):
             calibrate([obj, obj], [obj[:, :2]], SMALL)      # 视角数不一致
         with self.assertRaises(ValueError):
             calibrate([obj], [obj[:3, :2]], SMALL)          # 点数不足
+
+
+class TestFullDistortionModel(unittest.TestCase):
+    """5 参数 Brown–Conrady 畸变（k1, k2, p1, p2, k3）与牛顿法去畸变。"""
+
+    DIST5 = np.array([-0.30, 0.10, 0.0015, -0.0012, -0.02])
+
+    def test_tangential_and_k3_match_hand_formula(self) -> None:
+        """切向项与 k3 项必须能对上一组手算的归一化坐标。"""
+        x, y = 0.5, 0.2
+        pix = np.array([[K_TEST[0, 0] * x + K_TEST[0, 2], K_TEST[1, 1] * y + K_TEST[1, 2]]])
+        p1, p2, k3 = 0.002, -0.001, -0.03
+        r2 = x * x + y * y
+        xd = x + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+        yd = y + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+        out = distort_points(pix, K_TEST, np.array([0.0, 0.0, p1, p2, 0.0]))
+        self.assertAlmostEqual(float(out[0, 0]), K_TEST[0, 0] * xd + K_TEST[0, 2], places=10)
+        self.assertAlmostEqual(float(out[0, 1]), K_TEST[1, 1] * yd + K_TEST[1, 2], places=10)
+
+        # k3 只乘 r⁶：y = 0 时 x_d = x · (1 + k3 r⁶)，r² = x²
+        pix_axis = np.array([[K_TEST[0, 0] * 0.5 + K_TEST[0, 2], K_TEST[1, 2]]])
+        got = distort_points(pix_axis, K_TEST, np.array([0.0, 0.0, 0.0, 0.0, k3]))
+        expect_x = K_TEST[0, 0] * 0.5 * (1.0 + k3 * (0.5**6)) + K_TEST[0, 2]
+        self.assertAlmostEqual(float(got[0, 0]), expect_x, places=10)
+        self.assertAlmostEqual(float(got[0, 1]), K_TEST[1, 2], places=10)
+
+        # project_points 与 distort_points 必须用同一模型：把理想像素还原成 z=1 的三维点
+        pt3 = np.array([[x, y, 1.0]])
+        uv_proj = project_points(pt3, np.zeros(3), np.zeros(3), K_TEST, np.array([0.0, 0.0, p1, p2, 0.0]))
+        self.assertLess(float(np.abs(uv_proj - out).max()), 1e-9)
+
+    def test_five_param_round_trip_is_exact(self) -> None:
+        """正→反与反→正都必须回到机器精度（牛顿法 Jacobian 写错会这里露馅）。"""
+        grid_u, grid_v = np.meshgrid(np.linspace(0, 319, 17), np.linspace(0, 239, 13))
+        grid = np.stack([grid_u.ravel(), grid_v.ravel()], axis=1)
+        back = distort_points(undistort_points(grid, K_TEST, self.DIST5), K_TEST, self.DIST5)
+        self.assertLess(float(np.abs(back - grid).max()), 1e-9)
+
+        ideal = grid  # 同一批坐标当作理想点：distort 后再反解
+        round_trip = undistort_points(distort_points(ideal, K_TEST, self.DIST5), K_TEST, self.DIST5)
+        self.assertLess(float(np.abs(round_trip - ideal).max()), 1e-9)
+
+    def test_two_param_dist_is_backward_compatible(self) -> None:
+        pts = np.array([[10.0, 10.0], [160.0, 120.0], [310.0, 230.0]])
+        d2 = np.array([-0.25, 0.08])
+        d5 = np.array([-0.25, 0.08, 0.0, 0.0, 0.0])
+        self.assertTrue(np.allclose(distort_points(pts, K_TEST, d2), distort_points(pts, K_TEST, d5), atol=1e-12))
+        self.assertTrue(np.allclose(undistort_points(pts, K_TEST, d2), undistort_points(pts, K_TEST, d5), atol=1e-12))
+        with self.assertRaises(ValueError):
+            distort_points(pts, K_TEST, np.zeros(6))
+
+    def test_undistort_image_with_tangential_and_k3(self) -> None:
+        """带切向+k3 的渲染图，牛顿法去畸变后必须明显胜过未矫正。"""
+        poses = sample_poses(8, 5, 8, 0.025, K_TEST, SMALL, seed=7, dist=self.DIST5)
+        rvec, tvec = poses[0]
+        ideal = render_checkerboard(
+            5, 8, 0.025, rvec, tvec, K_TEST, np.zeros(5), image_size=SMALL, supersample=2
+        )
+        distorted = render_checkerboard(
+            5, 8, 0.025, rvec, tvec, K_TEST, self.DIST5, image_size=SMALL, supersample=2
+        )
+        corrected = undistort_image(distorted, K_TEST, self.DIST5)
+        inner = (slice(12, SMALL[0] - 12), slice(12, SMALL[1] - 12))
+        ref = ideal[inner] * 255.0
+        self.assertLess(psnr(ref, distorted[inner] * 255.0), 20.0)
+        self.assertGreater(psnr(ref, corrected[inner] * 255.0), 27.0)
+
+    def _wide_corners(self) -> tuple[np.ndarray, list[np.ndarray]]:
+        obj = checkerboard_object_points(5, 8, 0.025)
+        poses = sample_poses(8, 5, 8, 0.025, K_TEST, SMALL, seed=7, dist=self.DIST5)
+        truth = [project_points(obj, r, t, K_TEST, self.DIST5) for r, t in poses]
+        return obj, truth
+
+    def test_calibrate_modes_recover_parameters(self) -> None:
+        """四种 dist_mode 各自能解出什么、留下多少残差。"""
+        obj, truth = self._wide_corners()
+        args = ([obj] * len(truth), truth, SMALL)
+
+        none = calibrate(*args, dist_mode="none")
+        self.assertTrue(np.all(none.dist == 0.0))
+        self.assertEqual(none.dist.shape, (5,))
+        self.assertGreater(none.rms, 0.2)
+
+        radial = calibrate(*args, dist_mode="radial2")
+        self.assertLess(radial.rms, 0.05)
+        self.assertGreater(radial.rms, 1e-4)  # 切向与 k3 没建模，残差降不到 0
+        self.assertTrue(np.all(radial.dist[2:] == 0.0))
+        self.assertAlmostEqual(radial.k1, self.DIST5[0], delta=0.02)
+
+        tang = calibrate(*args, dist_mode="tangential")
+        self.assertLess(tang.rms, 1e-3)
+        self.assertEqual(tang.k3, 0.0)
+        self.assertAlmostEqual(tang.k1, self.DIST5[0], delta=0.01)
+        self.assertAlmostEqual(tang.k2, self.DIST5[1], delta=0.01)
+        self.assertAlmostEqual(tang.p1, self.DIST5[2], delta=1e-4)
+        self.assertAlmostEqual(tang.p2, self.DIST5[3], delta=1e-4)
+
+        full = calibrate(*args, dist_mode="full")
+        self.assertLess(full.rms, 1e-6)
+        for idx in range(5):
+            self.assertAlmostEqual(float(full.dist[idx]), float(self.DIST5[idx]), delta=1e-3)
+        self.assertAlmostEqual(full.fx, K_TEST[0, 0], delta=0.05)
+        self.assertAlmostEqual(full.fy, K_TEST[1, 1], delta=0.05)
+        # 属性与 dist 一致
+        self.assertEqual((full.k1, full.k2, full.p1, full.p2, full.k3), tuple(full.dist.tolist()))
+
+        # 旧参数 estimate_distortion=False 优先级高于 dist_mode
+        off = calibrate(*args, estimate_distortion=False, dist_mode="full")
+        self.assertTrue(np.all(off.dist == 0.0))
+
+    def test_invalid_dist_mode_raises(self) -> None:
+        obj, truth = self._wide_corners()
+        with self.assertRaises(ValueError):
+            calibrate([obj] * len(truth), truth, SMALL, dist_mode="bogus")
 
 
 class TestGridLabeling(unittest.TestCase):

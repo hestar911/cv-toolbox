@@ -43,7 +43,7 @@
 | 轮廓检测 | `vision.morphology` | 连通域标记（并查集两遍扫描）+ 外接框 |
 | 边缘检测 | `vision.edges` | Sobel 梯度、Canny（**可接 Otsu 自动阈值**）、LoG |
 | **角点检测** | `vision.corners` | Harris / Shi-Tomasi、X 角点四象限校验、**亚像素精化（梯度正交）** |
-| **相机标定** | `projects/camera_calib` | 归一化 DLT 单应、张正友内参、LM 重投影优化、去畸变 |
+| **相机标定** | `projects/camera_calib` | 归一化 DLT 单应、张正友内参、LM 重投影优化、**5 参数 Brown–Conrady 畸变（k1,k2,p1,p2,k3）**、牛顿法去畸变 |
 | **多视图几何** | `vision.geometry` | 归一化 8 点法、本质矩阵分解、三角化、PnP（DLT/LM/RANSAC）、立体矫正、AX=XB |
 | **最小配置求解器** | `vision.minimal_solvers` | **5 点法本质矩阵**（10 阶 action matrix）、**P3P**（Grunert 四次多项式）、**EPnP**（4 个控制点 + O(n) 零空间 + 批量 GN）、**广义相机 gP3P**（非共点射线 + 消元到 8 次多项式 + RANSAC）、**已知旋转轴 2 点 PnP**（重力先验 `R w = c` + 深度线性/二次方程 + RANSAC） |
 | **光束法平差与 SfM** | `vision.sfm` | **Schur 补 LM + 解析 Jacobian + Huber IRLS**、多视图三角化、Umeyama 相似对齐、**增量式 SfM**（5 点法初始化 + P3P 注册 + 联合 BA） |
@@ -66,7 +66,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（349 个用例）
+# 跑测试（355 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 # CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
@@ -129,7 +129,7 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | [`motion_detect`](projects/motion_detect/) | 固定机位视频的运动目标检测与跨帧关联 | 背景误差 0.70 灰度级，**2 目标 2 轨迹无跳变** | 滑动平均背景（鬼影，虚警 3.2）、帧差法 |
 | [`motion_detect/demo_sort`](projects/motion_detect/demo_sort.py) | 遮挡导致检测中断时，跟踪 ID 跳变 | 遮挡 5 帧后 **IDSW 1→0、Frag 1→0** | 纯 IoU 关联（无卡尔曼预测） |
 | [`motion_detect/demo_deepsort`](projects/motion_detect/demo_deepsort.py) | 目标在遮挡期间**减速**，位置线索完全失效 | 遮挡 24 帧后 **IDSW 1→0**（IoU 与 SORT 各断 1 次） | 纯 IoU 关联、SORT（无外观特征） |
-| [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px） |
+| [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用；广角镜头还有切向畸变与高阶径向项 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB**；广角 5 参数（精确角点，四角偏移 61 px）：**5 个系数全对，RMS 4.6e-14**，仅径向留 0.067 px，理想图 PSNR **17.8→33.3 dB / SSIM 0.866→0.991** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px）、广角只解 k1,k2（残留系统性角点偏差最大 0.50 px）、0.3 px 噪声下 full 的 k3 从 -0.02 跑到 +0.90 |
 | [`pose_estimate`](projects/pose_estimate/) | 两视图相对位姿、已知三维点的绝对位姿、相机与机械臂的外参 | 位姿旋转误差 **0.03°**（0.5 px 噪声）、三角化 PSNR 级精度、双目矫正行坐标差 **1.7e-13 px**、手眼 **0.25°/1.6 mm** | 未归一化 8 点法（2 px 噪声下旋转差 4.6 倍）、纯 DLT（噪声下差一个量级）、无 RANSAC（30% 外点直接崩） |
 | [`minimal_solver`](projects/minimal_solver/) | 误匹配多时把 RANSAC 采样点数从 8/6 压到 5/4/3；内点够多时换 EPnP 用全部点平均噪声；非共点射线（多相机 rig）怎么用 3 点定位姿；有重力先验时怎么用 **2 点**定位姿 | 5 点法 E 误差 **2.6e-14**、P3P 旋转误差 **6.8e-08°**、EPnP 无噪声 **1e-11°**；**外点 70% 时 8 点法崩（113°）、5 点法仍 0.19°；外点 70% 时 6 点 DLT 崩（162°）、P3P 仍 0.000°**；EPnP 1 px 噪声下 **4 点 0.64° → 200 点 0.039°**；gP3P 3 条非共点射线无噪声旋转误差 **2.9e-13°**，RANSAC 外点 60% 仍 **0.13°**；已知轴 P2P 无噪声候选 **1e-11°**、P3P 4 解按先验筛后只剩真解（先验角 8e-12° vs 32–60°）、RANSAC 外点 70% **0.06° / 28 ms**（P3P 0.24° / 124 ms） | 8 点法 / 6 点 DLT（采样成本 w⁸ / w⁶）；EPnP 的外点 ≥70% 档不如 P3P；把非共点射线当中心相机（垂距 0.55 vs 1e-16）；把先验当硬约束、先验偏 2° 时位姿也偏 2.0°（P3P 仍 0.19°） |
 | [`sfm`](projects/sfm/) | 多视图位姿与结构各自局部估计、误差互相累积；缺观测与粗差下怎么联合优化 | BA 无噪声扰动 **cost 1.5e5 → 7e-21（10 轮）**、位姿误差 **1.4e-10°**；增量式 SfM（0.5 px 噪声，6 相机×200 点，5 种子）加 BA：**重投影 0.745→0.607 px、旋转 0.21°→0.13°、点 0.0149→0.0108**；无噪声 SfM 拍到机器精度；10% 40 px 粗差下线性 **3.4°**、Huber δ=2 **1.16°**、剔除后 **0.32°** | 不加 BA 的增量式 SfM；线性最小二乘 vs Huber IRLS；缺失观测 0~50% 对照 |
@@ -140,7 +140,7 @@ python projects/doc_scan/demo.py           # 单应变换 + 直线拟合求交
 python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
 python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹配
 python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
-python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 去畸变
+python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 5 参数畸变去畸变
 python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
 python projects/minimal_solver/demo.py     # 5 点法 / P3P / EPnP / gP3P / 已知轴 P2P + 采样成本与全点平均对照
 python projects/sfm/demo.py                # BA 收敛 / 加不加 BA / 噪声与相机数 / 缺失观测 / Huber
@@ -179,9 +179,10 @@ cv-toolbox/
 │   │   ├── kalman.py         8 维线性卡尔曼（常量速度模型）
 │   │   ├── sort_tracker.py   SORT：预测 + 两阶段匹配 + 马氏门控
 │   │   └── track_metrics.py  MOTA / IDSW / MT / ML / Frag
-│   ├── camera_calib/       相机标定：张正友 + 畸变矫正
-│   │   ├── calib.py          DLT 单应 / 内参线性解 / LM 精修 / 去畸变
-│   │   └── synthetic.py      逆向光线追踪渲染棋盘格（提供真值）
+│   ├── camera_calib/       相机标定：张正友 + 5 参数畸变矫正
+│   │   ├── calib.py          DLT 单应 / 内参线性解 / LM 精修 / 5 参数 Brown–Conrady + 牛顿法去畸变
+│   │   ├── synthetic.py      逆向光线追踪渲染棋盘格（提供真值）
+│   │   └── demo.py           六节演示（角点 / 三档标定 / 畸变可辨识性 / 去畸变 / 噪声 / 广角 5 参数）
 │   ├── pose_estimate/      多视图几何：对极约束 + PnP + 立体测距 + 手眼标定
 │   │   ├── scene.py          带真值的合成场景（两视图 / 深度层 / AX=XB）
 │   │   └── demo.py           六节演示（每节都有真值指标与对照方法）
@@ -190,7 +191,7 @@ cv-toolbox/
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 349 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解、SfM 断言）
+├── tests/                # 355 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解、SfM 断言）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -263,7 +264,21 @@ Canny 四步齐全：高斯平滑 → Sobel 梯度 → 沿梯度方向的非极�
 | 重投影优化 | `calibrate` (LM) | 数值雅可比；阻尼项在"高斯-牛顿"与"梯度下降"间自动切换 |
 
 去畸变用**逆向映射**（遍历目标像素 → 反算源坐标 → 双线性取值），正向映射会留空洞。
-畸变模型没有解析反函数，用不动点迭代 `x ← x_d / (1 + k1r² + k2r⁴)` 反解。
+畸变模型是 **5 参数 Brown–Conrady**：`dist = (k1, k2, p1, p2, k3)`（与 OpenCV 顺序一致，
+旧的两参数 `(k1, k2)` 写法仍然接受）。径向因子 `d_r = 1 + k1r² + k2r⁴ + k3r⁶`，
+切向项 `2p1xy + p2(r²+2x²)` / `p1(r²+2y²) + 2p2xy` 描述镜头与传感器不平行的一阶效应：
+
+```text
+x_d = x·d_r + 2p1xy + p2(r² + 2x²)
+y_d = y·d_r + p1(r² + 2y²) + 2p2xy
+```
+
+`calibrate(dist_mode=...)` 可选 `"radial2"`（默认，只解 k1,k2）、`"tangential"`
+（k1,k2,p1,p2）、`"full"`（全部 5 项）或 `"none"`，未估计的项恒为 0。
+模型没有解析反函数：只有径向项时可把径向因子提到左边做不动点迭代
+`x ← x_d / d_r`，但加入切向项后 `x_d` 同时依赖 `x,y`，这种迭代会震荡；
+`undistort_points` 改用**二维牛顿法**（2×2 解析 Jacobian + 残差回溯），
+常规广角 4~6 次迭代到机器精度。
 
 实测（合成数据，有真值，见 `camera_calib/demo.py`）：
 
@@ -276,6 +291,21 @@ Canny 四步齐全：高斯平滑 → Sobel 梯度 → 沿梯度方向的非极�
 
 去掉畸变项，RMS 就降不下去——残差里剩下的全是畸变，这就是"为什么必须做非线性精修"。
 去畸变后与理想渲染图相比 PSNR 从 21.5 dB 升到 33.4 dB、SSIM 0.911→0.991。
+
+**广角镜头**（`fx=560, fy=540`，`k1=-0.35, k2=0.12, p1=0.0015, p2=-0.0012, k3=-0.02`，
+画面四角偏移约 61 px，精确角点 8 视角，见 demo 第六节）：
+
+| `dist_mode` | RMS/px | 结果 |
+|---|---:|---|
+| `none` | 1.19 | 针孔模型连焦距都被畸变拉偏（fx 577.9 vs 560） |
+| `radial2` | 0.067 | 切向与 k3 没建模，残留系统残差；反解到理想角点最大偏 **0.50 px** |
+| `tangential` | 2.1e-4 | k1,k2,p1,p2 解到 1e-4 精度，k3 未建模 |
+| **`full`** | **4.6e-14** | **5 个系数全部恢复，RMS 回到机器精度** |
+
+去畸变后与无畸变渲染图比：未矫正 PSNR 17.8 dB / SSIM 0.866，径向模型 32.3 dB / 0.988，
+全 5 参数 **33.3 dB / 0.991**。但把角点加上 σ=0.3 px 检测噪声后，三个模型 RMS 都是
+0.40 px 左右，`full` 的 k3 却从 −0.02 跑到 +0.90——k3 只管 r⁶ 项、与 k1/k2 强共线，
+数据撑不起 5 个自由度时它只会拟合噪声；模型阶数要由角点精度与画面覆盖决定。
 
 ### 多视图几何与位姿估计 `vision.geometry`
 
@@ -678,14 +708,15 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
   没有跨数据集通用值。这是它相对深度学习的结构性劣势，实测见 RESULTS.md 第 3、4 节。
 - **Canny 的自动阈值只在简单结构上可靠**：Otsu 假设幅值直方图双峰，纹理图上会偏松；
   工业检测仍建议手动标定双阈值。
-- **畸变模型只有径向 k1、k2**：不含切向 `p1,p2` 与高阶 `k3`，手机广角镜头离轴处残差
-  会偏大。`k2` 与 `k1` 强相关，8 视角下相对误差能到 100% 量级（虽然矫正效果不受影响），
-  要分离它们得让靶标铺到画面四角、并增加视角。
+- **畸变模型是 5 参数多项式 Brown–Conrady**：不是鱼眼的等距/立体投影模型，接近 180°
+  的超广角仍有模型外残差；`k3` 与 `k1/k2` 强共线，8 视角 + 0.3 px 角点噪声下 `full`
+  的 k3 估计会完全失真（RMS 却不降），因此默认只解 `k1,k2`，广角且角点足够准、
+  靶标铺到画面四角时再用 `dist_mode="full"`。切向 `p1,p2` 只是一阶模型，不能标定出
+  镜头-传感器的物理安装角。
 - **棋盘格标号依赖"正立拍摄"**：`label_checkerboard` 用四极点 + 单应反查，只处理靶标
   大致正立的情形；翻面拍摄需要 OpenCV `findChessboardCorners` 那种基于角点黑白极性
   的自动消歧。
-- **标定是平面靶标**：只能约束到平面单应能覆盖的自由度，不能标定镜头与传感器
-  不平行（切向畸变），也不能标定卷帘快门。
+- **标定是平面靶标**：只能约束到平面单应能覆盖的自由度，不能标定卷帘快门。
 - **SSIM 未做多尺度**：MS-SSIM 未实现。
 - **卡尔曼是线性模型**：只建模匀速运动，目标急转弯/加速时会外推失准。非线性场景
   需换 EKF/UKF。DeepSORT 已接外观特征（`projects/motion_detect/deepsort.py`），
@@ -739,7 +770,7 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - [x] 光束法平差（BA）+ 增量式 SfM，把多视图位姿与结构联合优化
 - [x] 用外观特征扩展为 DeepSORT（手工 HSV 直方图 + 级联匹配），压 IDSW
 - [ ] 把手工外观特征换成 CNN ReID（128 维），并做外观/位置的 λ 加权的混合代价
-- [ ] 加入切向畸变 `p1,p2` 与 `k3`，支持鱼眼/广角镜头
+- [x] 加入切向畸变 `p1,p2` 与 `k3`，支持广角镜头（Brown–Conrady 5 参数 + 牛顿法去畸变）
 
 ## 参考
 
@@ -747,6 +778,7 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - Harris, C. & Stephens, M. (1988). *A Combined Corner and Edge Detector.*
 - Shi, J. & Tomasi, C. (1994). *Good Features to Track.*
 - Zhang, Z. (2000). *A Flexible New Technique for Camera Calibration.*
+- Brown, D. C. (1966). *Decentering Distortion of Lenses.* Photogrammetric Engineering 32(3), 444–462.
 - Hartley, R. & Zisserman, A. (2004). *Multiple View Geometry in Computer Vision.* (2nd ed.)
 - Tsai, R. & Lenz, R. (1989). *A New Technique for Fully Autonomous and Efficient 3D Robotics Hand/Eye Calibration.*
 - Wang, Z. et al. (2004). *Image Quality Assessment: From Error Visibility to Structural Similarity.*

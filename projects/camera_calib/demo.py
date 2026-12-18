@@ -1,15 +1,16 @@
-"""项目五演示：相机标定（张正友法）与径向畸变矫正。
+"""项目五演示：相机标定（张正友法）与 5 参数畸变矫正。
 
-直接运行：``python projects/camera_calib/demo.py``（需要 numpy，约 10 秒）
+直接运行：``python projects/camera_calib/demo.py``（需要 numpy，约 25 秒）
 
 流程与真实标定完全一致，只是靶标图像由代码按**同一个畸变模型**渲染，
 所以内参、畸变、角点坐标全部有真值，可以把"标得准不准"量化出来：
 
-1. 渲染 8 张棋盘格照片（已知 K、k1/k2、每个视角的位姿）；
+1. 渲染 8 张棋盘格照片（已知 K、k1/k2 等畸变、每个视角的位姿）；
 2. Shi-Tomasi 检测角点 → 四象限极性筛选 → 梯度正交亚像素精化；
 3. 网格标号（四极点 + 单应反查）→ 每视角一套靶标点-像素点对应；
 4. 线性张正友解 → LM 精修，三档对照；
-5. 畸变系数恢复、去畸变往返自检、噪声鲁棒性。
+5. 畸变系数恢复、去畸变往返自检、噪声鲁棒性；
+6. 广角镜头：切向畸变 p1,p2 与 k3（5 参数 Brown–Conrady），四档模型对照。
 """
 
 from __future__ import annotations
@@ -37,10 +38,13 @@ from algobox.vision.corners import (
 )
 from projects.camera_calib import (
     calibrate,
+    checkerboard_object_points,
     distort_points,
     label_checkerboard,
     make_dataset,
+    project_points,
     render_checkerboard,
+    sample_poses,
     undistort_image,
     undistort_points,
 )
@@ -73,7 +77,7 @@ def detect_corners(image: np.ndarray, rows: int, cols: int) -> tuple[np.ndarray,
 
 def main() -> None:
     print("=" * 68)
-    print("项目五 · 相机标定与径向畸变矫正（张正友标定法，纯 NumPy）")
+    print("项目五 · 相机标定与镜头畸变矫正（张正友标定法，纯 NumPy）")
     print("=" * 68)
 
     # ---------- 0. 场景设定 ----------
@@ -162,7 +166,7 @@ def main() -> None:
     grid = np.stack([grid_u.ravel(), grid_v.ravel()], axis=1)
     roundtrip = distort_points(undistort_points(grid, K_TRUE, DIST_TRUE), K_TRUE, DIST_TRUE)
     print(f"undistort∘distort 往返误差: 最大 {np.abs(roundtrip - grid).max():.1e} px"
-          "（不动点迭代 30 次的收敛残差，数值上可视为精确）")
+          "（牛顿迭代 30 次的收敛残差，数值上可视为精确）")
 
     rvec0, tvec0 = poses[0]
     ideal_img = render_checkerboard(
@@ -200,9 +204,95 @@ def main() -> None:
     print(f"fx 估计 : {res_noisy.fx:.2f}（真值 {K_TRUE[0, 0]:.1f}，"
           f"相对误差 {abs(res_noisy.fx - K_TRUE[0, 0]) / K_TRUE[0, 0] * 100:.3f}%）")
 
+    # ---------- 6. 广角镜头：切向畸变 p1,p2 与 k3 ----------
+    print("\n【六】广角镜头：切向畸变 p1,p2 与 k3（5 参数 Brown–Conrady）")
+    print("  模型：x_d = x·d_r + 2p1xy + p2(r²+2x²)，y_d = y·d_r + p1(r²+2y²) + 2p2xy，")
+    print("        d_r = 1 + k1r² + k2r⁴ + k3r⁶，dist = (k1, k2, p1, p2, k3)（同 OpenCV 顺序）")
+    k_wide = np.array([[560.0, 0.0, 320.0], [0.0, 540.0, 240.0], [0.0, 0.0, 1.0]])
+    dist_wide = np.array([-0.35, 0.12, 0.0015, -0.0012, -0.02])
+    corners = np.array([[0.0, 0.0], [w - 1.0, 0.0], [0.0, h - 1.0], [w - 1.0, h - 1.0]])
+    shifts = np.linalg.norm(distort_points(corners, k_wide, dist_wide) - corners, axis=1)
+    print(f"  内参真值 fx={k_wide[0, 0]:.0f} fy={k_wide[1, 1]:.0f}；畸变真值 "
+          f"k1={dist_wide[0]:+.2f} k2={dist_wide[1]:+.2f} p1={dist_wide[2]:+.4f} "
+          f"p2={dist_wide[3]:+.4f} k3={dist_wide[4]:+.3f}")
+    print(f"  画面四角畸变偏移约 {shifts.mean():.0f} px（是普通镜头 19 px 的三倍多）")
+
+    obj_w = checkerboard_object_points(ROWS, COLS, SQUARE)
+    poses_w = sample_poses(8, ROWS, COLS, SQUARE, k_wide, IMAGE_SIZE, seed=17, dist=dist_wide)
+    truth_w = [project_points(obj_w, r, t, k_wide, dist_wide) for r, t in poses_w]
+    ideal_w = [project_points(obj_w, r, t, k_wide, np.zeros(5)) for r, t in poses_w]
+
+    print("  精确角点（无检测误差）下，四种畸变模型对照：")
+    names = ("k1", "k2", "p1", "p2", "k3")
+    print(f"{'dist_mode':<12}{'RMS/px':>10}" + "".join(f"{n:>10}" for n in names) + f"{'fx':>8}")
+    print("-" * 70)
+    w_res = {}
+    for mode in ("none", "radial2", "tangential", "full"):
+        r = calibrate([obj_w] * len(poses_w), truth_w, IMAGE_SIZE, dist_mode=mode)
+        w_res[mode] = r
+        print(f"{mode:<12}{r.rms:>10.3g}" + "".join(f"{r.dist[j]:>10.5f}" for j in range(5))
+              + f"{r.fx:>8.2f}")
+    e_rad = np.concatenate([
+        np.linalg.norm(undistort_points(tr, k_wide, w_res["radial2"].dist) - ide, axis=1)
+        for tr, ide in zip(truth_w, ideal_w)
+    ])
+    e_full = np.concatenate([
+        np.linalg.norm(undistort_points(tr, k_wide, w_res["full"].dist) - ide, axis=1)
+        for tr, ide in zip(truth_w, ideal_w)
+    ])
+    print(f"  · none（针孔）连焦距都被畸变拉偏：RMS {w_res['none'].rms:.2f} px，fx 偏 "
+          f"{abs(w_res['none'].fx - k_wide[0, 0]):.0f}；radial2 已很接近，但残留 "
+          f"{w_res['radial2'].rms:.3f} px；")
+    print("    tangential 把 p1,p2 解到 1e-4 精度；full 5 个系数全对，RMS 回到机器精度。")
+    print(f"  · 去掉畸变后角点与理想坐标的偏差：radial2 均值 {e_rad.mean():.3f} px / "
+          f"最大 {e_rad.max():.3f} px，full {e_full.max():.1e} px。")
+
+    rng_w = np.random.default_rng(0)
+    noisy_w = [t + rng_w.normal(0.0, 0.3, t.shape) for t in truth_w]
+    print("\n  角点带 σ=0.3 px 检测噪声时，多出来的自由度还可信吗？")
+    print(f"{'dist_mode':<12}{'RMS/px':>10}{'k1':>10}{'k2':>10}{'p1':>10}{'p2':>10}{'k3':>10}")
+    print("-" * 72)
+    noisy_res = {}
+    for mode in ("radial2", "tangential", "full"):
+        r = calibrate([obj_w] * len(poses_w), noisy_w, IMAGE_SIZE, dist_mode=mode)
+        noisy_res[mode] = r
+        print(f"{mode:<12}{r.rms:>10.3f}" + "".join(f"{r.dist[j]:>10.4f}" for j in range(5)))
+    print(f"  ↑ 三行 RMS 几乎一样（{noisy_res['radial2'].rms:.3f} → {noisy_res['tangential'].rms:.3f}），"
+          f"full 却把 k3 从 -0.02 甩到 {noisy_res['full'].k3:+.2f}：")
+    print("    k3 只管 r⁶ 项，与 k1/k2 强共线；数据撑不起 5 个自由度时它会去拟合噪声。")
+    print("    模型阶数不是越高越好——要看角点精度和画面覆盖能不能辨识出这些参数。")
+
+    rvec_w, tvec_w = poses_w[0]
+    ideal_img_w = render_checkerboard(
+        ROWS, COLS, SQUARE, rvec_w, tvec_w, k_wide, np.zeros(5),
+        image_size=IMAGE_SIZE, supersample=2,
+    )
+    dist_img_w = render_checkerboard(
+        ROWS, COLS, SQUARE, rvec_w, tvec_w, k_wide, dist_wide,
+        image_size=IMAGE_SIZE, supersample=2,
+    )
+    inner_w = (slice(24, h - 24), slice(24, w - 24))
+    ref_w = ideal_img_w[inner_w] * 255.0
+    print("\n  去畸变效果（视角 0，与同视角无畸变渲染图比）：")
+    print(f"{'model':<22}{'PSNR/dB':>10}{'SSIM':>9}{'MAE(灰度)':>12}")
+    print("-" * 53)
+    print(f"{'raw (distorted)':<22}{psnr(ref_w, dist_img_w[inner_w] * 255.0):>10.2f}"
+          f"{ssim(ref_w, dist_img_w[inner_w] * 255.0):>9.4f}"
+          f"{np.abs(ideal_img_w - dist_img_w)[inner_w].mean() * 255:>12.2f}")
+    for label, dist_est in [
+        ("undistort radial2", w_res["radial2"].dist),
+        ("undistort full-5", w_res["full"].dist),
+    ]:
+        corr_w = undistort_image(dist_img_w, k_wide, dist_est)
+        print(f"{label:<22}{psnr(ref_w, corr_w[inner_w] * 255.0):>10.2f}"
+              f"{ssim(ref_w, corr_w[inner_w] * 255.0):>9.4f}"
+              f"{np.abs(ideal_img_w - corr_w)[inner_w].mean() * 255:>12.2f}")
+
     print("\n结论：标定的精度瓶颈不在优化器，而在**角点定位**——把角点从 ±0.5 px 的")
     print(f"      像素格点精化到 {all_err.mean():.2f} px，才是内参能压到 0.1% 的根本原因；")
     print("      线性解给出可用初值，LM 把畸变吸收进模型后 RMS 再降三分之二。")
+    print("      广角镜头要把切向 p1,p2 与 k3 一起建模；但 k3 只在角点足够准、")
+    print("      靶标铺满画面四角时才可辨识，否则它只会去拟合噪声。")
 
 
 if __name__ == "__main__":
