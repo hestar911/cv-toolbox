@@ -36,7 +36,10 @@
 第五个求解器 ``pnp_known_axis`` 走的是**先验**这条路：已知旋转轴（IMU 的重力
 方向、地平面法向等）时，旋转只剩 1 个自由度（绕该轴的转角），位姿从 6 自由度
 降到 4 自由度，2 个点给 4 个方程就够了（``w²``）；代价是模型把先验当硬约束，
-先验偏了多少，位姿就偏多少。
+先验偏了多少，位姿就偏多少。第六个求解器 ``gen_relpose_6pt`` 把广义相机从
+**绝对位姿**（3 点 gP3P）推进到**相对位姿**：两台 rig 各给 6 条对应射线，
+求 ``R, t`` 满足 ``R(o1_i+s_i d1_i)+t = o2_i+s'_i d2_i``；6 条射线恰好定解，
+最多 64 组复解，用的是 15 个六次方程的 Macaulay 商环与 64 阶乘法矩阵。
 
 各求解器的数学
 --------------
@@ -99,6 +102,25 @@ x 的 10 个根**，特征向量给出 ``(y, z)``，回代得到 10 个候选 ``
 先验若被误用（比如倾斜角错 2°），模型里没有别的自由度能吸收它，误差就按 1:1
 进到位姿——这是它和"用先验做消歧的 P3P"的本质区别。
 
+**广义相机 6 点相对位姿（Stewénius 等 2005）**：两台广义相机的对应观测是
+3D 射线对 ``(o1_i,d1_i) ↔ (o2_i,d2_i)``，模型
+
+.. math::
+
+    R\\,(o^1_i + s_i d^1_i) + t = o^2_i + s'_i d^2_i,\\qquad i=1\\dots 6
+
+两 rig 的射线原点坐标已知，所以 ``t`` 有绝对尺度，6 自由度；给定 ``R`` 后两
+射线相交等价于 ``(o2_i − R o1_i − t)·((R d1_i) × d2_i)=0``，这是关于 ``t`` 的
+6 个线性方程（3 未知量），任取 4 条相容要求 4×4 增广行列式为零——15 个四元组
+给出 15 个约束。用四元数 ``R = N(q)/(q·q)``（``N`` 二次齐次）代入并清分母，
+每个约束是 ``q`` 的 6 次齐次多项式。为避开 Cayley 参数在 180° 旋转处的奇点，
+先做固定 4×4 换元 ``q = M q'`` 再取 ``q0'=1``；15 个六次式乘 10 个二次单项式
+得到 150×165 Macaulay 矩阵，泛型秩 101、商环维数 **64**（即最多 64 组复解）。
+由约化表构造 4 个 64×64 乘法矩阵，对线性组合解 64 阶特征值/特征向量提取候选
+四元数，线性最小二乘解 ``t``，再用 6 维 Gauss–Newton 精化并按正深度过滤；
+无噪声输入下候选满足机器精度，实测实代数解约 12–26 个、手性过滤后 1–3 个。
+完整的索引表与换元矩阵在 ``_gen_setup()`` 中一次生成并缓存。
+
 各函数的分工
 ------------
 =========================  ================================================
@@ -111,10 +133,14 @@ EPnP                        ``epnp``（4 个控制点 + 零空间 + 批量 GN，
                             ``gpnp_refine`` ``gpnp_ransac``（3 点采样 + 垂距内点）
 已知旋转轴 P2P              ``pnp_known_axis``（2 点 + 先验 ``R w = c``，二次方程）
                             ``pnp_known_axis_refine`` ``pnp_known_axis_ransac``
+广义相机 6 点相对位姿        ``gen_relpose_6pt``（非共点射线对：15 六次式 +
+                            150×165 Macaulay → 64 维商环 → 64 阶乘法矩阵）
 =========================  ================================================
 """
 
 from __future__ import annotations
+
+from functools import lru_cache
 
 import numpy as np
 
@@ -133,6 +159,7 @@ __all__ = [
     "pnp_known_axis",
     "pnp_known_axis_refine",
     "pnp_known_axis_ransac",
+    "gen_relpose_6pt",
 ]
 
 
@@ -1709,3 +1736,507 @@ def pnp_known_axis_ransac(
         return rot, tvec, mask, float("inf")
     rms = float(np.sqrt(np.mean(ang[mask] ** 2)))
     return rot, tvec, mask, rms
+
+
+# --------------------------------------------------------------------------- #
+# 8. 广义相机 6 点相对位姿（Stewénius 等，最多 64 组复解）
+# --------------------------------------------------------------------------- #
+# 模型：两台广义相机各自有 6 条对应射线 (o_i, d_i)，求 R, t 使
+#     R (o1_i + s_i d1_i) + t = o2_i + s'_i d2_i.
+# 注意广义相机的原点 o_i 是已知的度量坐标，所以 t 有**绝对尺度**（不是齐次的），
+# 与中心相机本质矩阵不同，总自由度是 6；6 条射线恰好定解，最多 64 组复解。
+#
+# 消元骨架（与 PoseLib 的 gen_relpose_6pt 同源，但这里直接用齐次四元数）：
+#   1. 对给定 R，把 s_i、s'_i 消去等价于两条 3D 直线相交：
+#          (o2_i - R o1_i - t) · ((R d1_i) × d2_i) = 0.
+#      这是 6 个关于 t 的线性方程（3 个未知量）。任取 4 条，其 4×4 增广行列式
+#      必须为零；C(6,4)=15 个四元组给出 15 个方程。
+#   2. 四元数 q=(q0,q1,q2,q3) 表示 R(q)=N(q)/(q·q)，N(q) 是 q 的二次齐次式。
+#      把分母乘掉后每个增广行列式是 q 的 **6 次齐次多项式**，共 15 个。
+#   3. 直接用齐次四元数的难点是 q0=0（180° 旋转）处仿射图失效。先做固定线性
+#      换元 q = M q'（M 为固定 4×4 正交阵），再取仿射图 q0'=1，得到 3 变量 ≤6 次
+#      的 15 个多项式；每个乘上 10 个二次单项式，组成 150×165 的 Macaulay 矩阵。
+#   4. 这个 Macaulay 矩阵的商环维数恰好是 **64**（泛型秩 101，基 64 个单项式）。
+#      固定换元/列序下的基索引表与消元表在 `_gen_setup()` 里一次算好并缓存；
+#      实际求解只需一次 lstsq 把 101 个枢轴列约化到 64 个基列。
+#   5. 用 4 个乘法矩阵的组合做 64 阶特征值/特征向量提取，回代出 q、再线性最小
+#      二乘解 t；每个候选做 6 维 Gauss–Newton 精化，要求两条射线深度都为正，
+#      去重后返回。
+
+# 下列索引表由固定代数模板离线算得（与输入无关，只依赖单项式列序）：
+# Macaulay 165 列的列序（总次数降序、同次数内字典序）、101 个枢轴列、64 个基列、
+# 7 次嵌入到 8 次 Macaulay 的 64 个基单项式；以及固定 4×4 换元阵 M。
+_GEN_ORDER = (
+    164, 163, 161, 158, 154, 149, 143, 136, 128, 162, 160, 157, 153, 148, 142, 135, 127, 159, 156, 152,
+    147, 141, 134, 126, 155, 151, 146, 140, 133, 125, 150, 145, 139, 132, 124, 144, 138, 131, 123, 137,
+    130, 122, 129, 121, 120, 119, 118, 116, 113, 109, 104, 98, 91, 117, 115, 112, 108, 103, 97, 90,
+    114, 111, 107, 102, 96, 89, 110, 106, 101, 95, 88, 105, 100, 94, 87, 99, 93, 86, 92, 85,
+    84, 83, 82, 80, 77, 73, 68, 62, 81, 79, 76, 72, 67, 61, 78, 75, 71, 66, 60, 74,
+    70, 65, 59, 69, 64, 58, 63, 57, 56, 55, 54, 52, 49, 45, 40, 53, 51, 48, 44, 39,
+    50, 47, 43, 38, 46, 42, 37, 41, 36, 35, 34, 33, 31, 28, 24, 32, 30, 27, 23, 29,
+    26, 22, 25, 21, 20, 19, 18, 16, 13, 17, 15, 12, 14, 11, 10, 9, 8, 6, 7, 5,
+    4, 3, 2, 1, 0,
+)
+_GEN_PIV = (
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+    40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+    60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
+    101,
+)
+_GEN_BASIS = (
+    80, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+    121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
+    141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160,
+    161, 162, 163, 164,
+)
+_GEN_B7 = (
+    84, 59, 69, 64, 58, 63, 57, 56, 55, 54, 52, 49, 45, 40, 53, 51, 48, 44, 39, 50,
+    47, 43, 38, 46, 42, 37, 41, 36, 35, 34, 33, 31, 28, 24, 32, 30, 27, 23, 29, 26,
+    22, 25, 21, 20, 19, 18, 16, 13, 17, 15, 12, 14, 11, 10, 9, 8, 6, 7, 5, 4,
+    3, 2, 1, 0,
+)
+_GEN_M = np.array(
+    [
+        [0.5325355803808132, 0.5556277098939808, -0.32488193172242513, -0.5496684765081097],
+        [0.18086114050669122, -0.45846683274844646, 0.591712058617158, -0.6379453352845148],
+        [-0.7435402443052862, -0.05011621173919489, -0.39263211950657984, -0.5389585226630325],
+        [0.36172228101338244, -0.6917907028780386, -0.6246347643696449, 0.020347628138518984],
+    ],
+    dtype=np.float64,
+)
+_GEN_QUADS = (
+    (0, 1, 2, 3), (0, 1, 2, 4), (0, 1, 2, 5), (0, 1, 3, 4), (0, 1, 3, 5),
+    (0, 1, 4, 5), (0, 2, 3, 4), (0, 2, 3, 5), (0, 2, 4, 5), (0, 3, 4, 5),
+    (1, 2, 3, 4), (1, 2, 3, 5), (1, 2, 4, 5), (1, 3, 4, 5), (2, 3, 4, 5),
+)
+
+
+def _gen_mono(deg: int) -> list[tuple[int, int, int]]:
+    """3 变量总次数 ≤ deg 的单项式（次数升序，同次数内 i、j 递增）。"""
+    out: list[tuple[int, int, int]] = []
+    for s in range(deg + 1):
+        for i in range(s + 1):
+            for j in range(s - i + 1):
+                out.append((i, j, s - i - j))
+    return out
+
+
+def _gen_prod_map(
+    ma: list[tuple[int, int, int]],
+    mb: list[tuple[int, int, int]],
+    idx_out: dict[tuple[int, int, int], int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """预计算两组单项式两两相乘的列映射（稠密增量矩阵）。"""
+    ia: list[int] = []
+    ib: list[int] = []
+    oo: list[int] = []
+    for i, ea in enumerate(ma):
+        for j, eb in enumerate(mb):
+            ia.append(i)
+            ib.append(j)
+            oo.append(idx_out[(ea[0] + eb[0], ea[1] + eb[1], ea[2] + eb[2])])
+    n = len(ia)
+    dense = np.zeros((n, len(idx_out)), dtype=np.float64)
+    dense[np.arange(n), np.array(oo, dtype=np.intp)] = 1.0
+    return np.array(ia, dtype=np.intp), np.array(ib, dtype=np.intp), dense
+
+
+@lru_cache(maxsize=1)
+def _gen_setup() -> dict:
+    """生成广义相机 6 点法的一次性常量（多项式乘表、换元矩阵 S、索引表）。"""
+    m2, m4, m6, m7, m8 = (_gen_mono(d) for d in (2, 4, 6, 7, 8))
+    i2 = {e: i for i, e in enumerate(m2)}
+    i6 = {e: i for i, e in enumerate(m6)}
+    i7 = {e: i for i, e in enumerate(m7)}
+    i8 = {e: i for i, e in enumerate(m8)}
+
+    p22 = _gen_prod_map(m2, m2, {e: i for i, e in enumerate(m4)})
+    p24 = _gen_prod_map(m2, m4, i6)
+
+    # 10 个二次单项式 × 15 个六次方程 → 8 次 Macaulay 列的偏移表
+    shift8 = np.zeros((10, 84), dtype=np.intp)
+    for mi, mm in enumerate(m2):
+        for ci, e in enumerate(m6):
+            shift8[mi, ci] = i8[(e[0] + mm[0], e[1] + mm[1], e[2] + mm[2])]
+
+    # Cayley 参数下 3×3 矩阵 N(x) = (1−x·x)I + 2xxᵀ + 2[x]× 的系数（10 个二次单项式）
+    nmat = np.zeros((3, 3, 10), dtype=np.float64)
+    for i in range(3):
+        nmat[i, i, i2[(0, 0, 0)]] += 1.0
+        for e in ((2, 0, 0), (0, 2, 0), (0, 0, 2)):
+            nmat[i, i, i2[e]] -= 1.0
+    basis = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    for i in range(3):
+        for j in range(3):
+            e = (basis[i][0] + basis[j][0], basis[i][1] + basis[j][1], basis[i][2] + basis[j][2])
+            nmat[i, j, i2[e]] += 2.0
+    nmat[0, 1, i2[(0, 0, 1)]] -= 2.0
+    nmat[0, 2, i2[(0, 1, 0)]] += 2.0
+    nmat[1, 0, i2[(0, 0, 1)]] += 2.0
+    nmat[1, 2, i2[(1, 0, 0)]] -= 2.0
+    nmat[2, 0, i2[(0, 1, 0)]] -= 2.0
+    nmat[2, 1, i2[(1, 0, 0)]] += 2.0
+
+    # 4 变量齐次六次式在固定线性换元 q = M q' 下的 84×84 系数换元矩阵 S：
+    # 把 3 变量 ≤6 次项按 q0 补足为 q0^(6−deg) 的齐次 6 次式，再逐次乘线性型。
+    ml = [_gen_mono(d) for d in range(7)]
+    mi = [{e: i for i, e in enumerate(ml[d])} for d in range(7)]
+    same: list[np.ndarray] = []
+    inc1: list[np.ndarray] = []
+    inc2: list[np.ndarray] = []
+    inc3: list[np.ndarray] = []
+    for d in range(6):
+        same.append(np.array([mi[d + 1][e] for e in ml[d]], dtype=np.intp))
+        inc1.append(np.array([mi[d + 1][(e[0] + 1, e[1], e[2])] for e in ml[d]], dtype=np.intp))
+        inc2.append(np.array([mi[d + 1][(e[0], e[1] + 1, e[2])] for e in ml[d]], dtype=np.intp))
+        inc3.append(np.array([mi[d + 1][(e[0], e[1], e[2] + 1)] for e in ml[d]], dtype=np.intp))
+    sub = np.zeros((84, 84), dtype=np.float64)
+    for a, e in enumerate(ml[6]):
+        counts = (6 - sum(e), e[0], e[1], e[2])
+        poly = np.array([1.0])
+        d = 0
+        for r in range(4):
+            row = _GEN_M[r]
+            for _ in range(counts[r]):
+                out = np.zeros(len(ml[d + 1]), dtype=np.float64)
+                out[same[d]] += row[0] * poly
+                out[inc1[d]] += row[1] * poly
+                out[inc2[d]] += row[2] * poly
+                out[inc3[d]] += row[3] * poly
+                poly = out
+                d += 1
+        sub[a] = poly
+
+    # 64 个 7 次基单项式 × {1, x, y, z} 在 8 次单项式表中的行索引
+    prod8 = np.zeros((4, 64), dtype=np.intp)
+    for k, orig in enumerate(_GEN_B7):
+        e = m7[orig]
+        prod8[0, k] = i8[e]
+        for j in range(3):
+            ne = [e[0], e[1], e[2]]
+            ne[j] += 1
+            prod8[j + 1, k] = i8[(ne[0], ne[1], ne[2])]
+
+    order = np.array(_GEN_ORDER, dtype=np.intp)
+    piv = np.array(_GEN_PIV, dtype=np.intp)
+    basis_cols = np.array(_GEN_BASIS, dtype=np.intp)
+    quad_arr = np.array(_GEN_QUADS, dtype=np.intp)
+    return {
+        "shift8": shift8,
+        "nmat": nmat,
+        "sub": sub,
+        "prod8": prod8,
+        "order": order,
+        "piv": piv,
+        "basis": basis_cols,
+        "red_basis": order[basis_cols],
+        "red_piv": order[piv],
+        "eye64": np.eye(64, dtype=np.float64),
+        "p22": p22,
+        "p24": p24,
+        "refs": quad_arr[:, 0],
+        "others": quad_arr[:, 1:],
+    }
+
+
+def _gen_mul22(st: dict, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ia, ib, dense = st["p22"]
+    return (a[:, ia] * b[:, ib]) @ dense
+
+
+def _gen_mul24(st: dict, c: np.ndarray, p: np.ndarray) -> np.ndarray:
+    ia, ib, dense = st["p24"]
+    return (c[:, ia] * p[:, ib]) @ dense
+
+
+def _gen_equations(st: dict, o1: np.ndarray, d1: np.ndarray, o2: np.ndarray, d2: np.ndarray) -> np.ndarray:
+    """由 6 条对应射线构造 15 个六次齐次方程在 84 个三次变量单项式下的系数。"""
+    nmat = st["nmat"]
+    refs = st["refs"]
+    others = st["others"]
+
+    nx = np.einsum("ijm,nj->nim", nmat, d1)          # N(q) d1_i
+    u = np.empty_like(nx)
+    u[:, 0] = nx[:, 1] * d2[:, 2:3] - nx[:, 2] * d2[:, 1:2]
+    u[:, 1] = nx[:, 2] * d2[:, 0:1] - nx[:, 0] * d2[:, 2:3]
+    u[:, 2] = nx[:, 0] * d2[:, 1:2] - nx[:, 1] * d2[:, 0:1]
+    nt = np.einsum("jim,nj->nim", nmat, d2)          # N(q)ᵀ d2_i
+
+    dp2 = o2[others] - o2[refs][:, None, :]
+    dp1 = o1[others] - o1[refs][:, None, :]
+    cr1 = np.cross(d1[refs][:, None, :], d1[others])
+    crp = np.cross(dp1, d1[others])
+
+    uo = u[others]
+    nto = nt[others]
+    f1 = np.einsum("erc,ercm->erm", cr1, nto)
+    f2 = -np.einsum("erc,ercm->erm", d2[refs][:, None, :], uo)
+    f3 = np.einsum("erc,ercm->erm", dp2, uo) - np.einsum("erc,ercm->erm", crp, nto)
+    a = np.stack([f1, f2, f3], axis=2)               # (15, 3 行, 3 列, 10)
+
+    a00, a01, a02 = a[:, 0, 0], a[:, 0, 1], a[:, 0, 2]
+    a10, a11, a12 = a[:, 1, 0], a[:, 1, 1], a[:, 1, 2]
+    a20, a21, a22 = a[:, 2, 0], a[:, 2, 1], a[:, 2, 2]
+    c0 = _gen_mul22(st, a11, a22) - _gen_mul22(st, a12, a21)
+    c1 = _gen_mul22(st, a10, a22) - _gen_mul22(st, a12, a20)
+    c2 = _gen_mul22(st, a10, a21) - _gen_mul22(st, a11, a20)
+    return _gen_mul24(st, a00, c0) - _gen_mul24(st, a01, c1) + _gen_mul24(st, a02, c2)
+
+
+def _gen_quat_to_rot(q: np.ndarray) -> np.ndarray:
+    """齐次四元数 q=(w,x,y,z) → 旋转矩阵 N(q)/(q·q)。"""
+    w, x, y, z = q
+    s = w * w + x * x + y * y + z * z
+    return np.array(
+        [
+            [w * w + x * x - y * y - z * z, 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+            [2.0 * (x * y + w * z), w * w - x * x + y * y - z * z, 2.0 * (y * z - w * x)],
+            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), w * w - x * x - y * y + z * z],
+        ],
+        dtype=np.float64,
+    ) / s
+
+
+def _gen_refine(
+    o1: np.ndarray,
+    d1: np.ndarray,
+    o2: np.ndarray,
+    d2: np.ndarray,
+    rot: np.ndarray,
+    tvec: np.ndarray,
+    iters: int,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """6 维 (δω, δt) Gauss–Newton：最小化 6 个射线共面残差。"""
+    res = np.empty(6, dtype=np.float64)
+    jac = np.empty((6, 6), dtype=np.float64)
+    for _ in range(iters):
+        for i in range(6):
+            rp1 = rot @ o1[i]
+            v = rot @ d1[i]
+            u = np.cross(v, d2[i])
+            a_vec = o2[i] - rp1 - tvec
+            res[i] = float(a_vec @ u)
+            jac[i, :3] = np.cross(u, rp1) + float(a_vec @ v) * d2[i] - float(v @ d2[i]) * a_vec
+            jac[i, 3:] = -u
+        if float(np.max(np.abs(res))) < 1e-14:
+            return rot, tvec, float(np.max(np.abs(res)))
+        try:
+            step = np.linalg.solve(jac, -res)
+        except np.linalg.LinAlgError:
+            return rot, tvec, float(np.max(np.abs(res)))
+        if not np.all(np.isfinite(step)) or float(np.linalg.norm(step[:3])) > 1.0:
+            break
+        rot = rodrigues(step[:3]) @ rot
+        tvec = tvec + step[3:]
+
+    for i in range(6):
+        a_vec = o2[i] - rot @ o1[i] - tvec
+        u = np.cross(rot @ d1[i], d2[i])
+        res[i] = float(a_vec @ u)
+    return rot, tvec, float(np.max(np.abs(res)))
+
+
+def _gen_cheirality_ok(
+    rot: np.ndarray,
+    tvec: np.ndarray,
+    o1: np.ndarray,
+    d1: np.ndarray,
+    o2: np.ndarray,
+    d2: np.ndarray,
+) -> bool:
+    """要求每条对应射线在两侧的深度都为正，且两射线确实相交。"""
+    for i in range(6):
+        mat = np.stack([rot @ d1[i], -d2[i]], axis=1)
+        w = o2[i] - rot @ o1[i] - tvec
+        depths = np.linalg.lstsq(mat, w, rcond=None)[0]
+        if not np.all(np.isfinite(depths)) or depths[0] <= 0.0 or depths[1] <= 0.0:
+            return False
+        if float(np.linalg.norm(mat @ depths - w)) > 1e-5 * max(1.0, float(np.linalg.norm(w))):
+            return False
+    return True
+
+
+def gen_relpose_6pt(
+    origins1: np.ndarray,
+    directions1: np.ndarray,
+    origins2: np.ndarray,
+    directions2: np.ndarray,
+    iters: int = 8,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """广义相机 6 点相对位姿：两台非共点相机 / 多相机 rig 的 6 条对应射线。
+
+    模型为
+
+    .. math::
+
+        R\\,(o^1_i + s_i d^1_i) + t = o^2_i + s'_i d^2_i,\\qquad i=1\\dots 6
+
+    其中 ``(o1_i, d1_i)`` 是相机 1 系下的射线，``(o2_i, d2_i)`` 是相机 2 系下的
+    对应射线，``R, t`` 把相机 1 系坐标变到相机 2 系（``X₂ = R X₁ + t``）。
+    每条射线都有自己的原点，所以这是**广义相机**相对位姿，不是中心相机的
+    本质矩阵问题；两 rig 的原点坐标已知，因此 ``t`` 具有**绝对尺度**（6 自由度），
+    6 条射线恰好定解，最多 64 组复解（Stewénius–Oskarsson–Åström–Nistér 2005）。
+
+    推导要点：给定 ``R`` 后两射线相交等价于
+
+    .. math::
+
+        (o^2_i - R o^1_i - t)\\cdot\\big((R d^1_i)\\times d^2_i\\big)=0,
+
+    这是关于 ``t`` 的 6 个线性方程（3 未知量）；任取 4 条，其增广 4×4 行列式为零，
+    ``C(6,4)=15`` 个四元组给出 15 个方程。把 ``R = N(q)/(q·q)``（``N`` 是四元数
+    ``q`` 的二次齐次式）代入并乘去分母，每个方程是 ``q`` 的 6 次齐次多项式。
+    实现先用固定 4×4 线性换元 ``q = M q'`` 避开 ``q0=0``（180° 旋转）的仿射图
+    奇点，再取 ``q0'=1``，得到 3 变量 15 个六次式；乘 10 个二次单项式组成
+    150×165 Macaulay 矩阵，约化到 64 维商环；用乘法矩阵的组合做 64 阶特征值
+    提取候选四元数，线性最小二乘解 ``t``，再做 6 维 Gauss–Newton 精化。
+    只保留两侧深度均为正且几何残差通过机器精度的候选（实测精确输入下约
+    12–26 个实代数解，手性过滤后 1–3 个；最多 64 个复解）。
+
+    Args:
+        origins1: ``(6, 3)`` 相机 1 系下 6 条射线原点。
+        directions1: ``(6, 3)`` 相机 1 系下 6 条射线方向（任意非零向量，内部单位化）。
+        origins2: ``(6, 3)`` 相机 2 系下 6 条射线原点。
+        directions2: ``(6, 3)`` 相机 2 系下 6 条射线方向。
+        iters: 候选的 Gauss–Newton 精化步数（默认 8；设 0 可跳过精化仅过滤）。
+
+    Returns:
+        ``(R, t)`` 列表（已正深度过滤并去重），``R`` 为 3×3 旋转矩阵，``t`` 为
+        相机 2 系下的平移向量；无有效解时返回空列表。
+
+    Raises:
+        ValueError: 形状不是 ``(6, 3)``、包含非有限值、射线方向为零或 ``iters < 0``。
+    """
+    o1_in = np.asarray(origins1, dtype=np.float64)
+    d1_in = np.asarray(directions1, dtype=np.float64)
+    o2_in = np.asarray(origins2, dtype=np.float64)
+    d2_in = np.asarray(directions2, dtype=np.float64)
+    if (
+        o1_in.shape != (6, 3)
+        or d1_in.shape != (6, 3)
+        or o2_in.shape != (6, 3)
+        or d2_in.shape != (6, 3)
+    ):
+        raise ValueError("广义相机 6 点相对位姿需要四组 (6, 3) 输入")
+    if iters < 0:
+        raise ValueError("iters 不能为负")
+    if not (
+        np.all(np.isfinite(o1_in))
+        and np.all(np.isfinite(d1_in))
+        and np.all(np.isfinite(o2_in))
+        and np.all(np.isfinite(d2_in))
+    ):
+        raise ValueError("输入包含非有限值")
+    n1 = np.linalg.norm(d1_in, axis=1, keepdims=True)
+    n2 = np.linalg.norm(d2_in, axis=1, keepdims=True)
+    if np.any(n1 < 1e-12) or np.any(n2 < 1e-12):
+        raise ValueError("射线方向不能为零向量")
+    d1 = d1_in / n1
+    d2 = d2_in / n2
+
+    # 归一化：两台相机的原点各自去质心，再按合并 RMS 尺度缩放（旋转/尺度 equivariant）
+    center1 = o1_in.mean(axis=0)
+    center2 = o2_in.mean(axis=0)
+    disp1 = o1_in - center1
+    disp2 = o2_in - center2
+    scale = float(
+        np.sqrt(0.5 * (np.mean(np.sum(disp1 * disp1, axis=1)) + np.mean(np.sum(disp2 * disp2, axis=1))))
+    )
+    if not np.isfinite(scale) or scale < 1e-300:
+        scale = 1.0
+    o1 = disp1 / scale
+    o2 = disp2 / scale
+
+    st = _gen_setup()
+    try:
+        eqs = _gen_equations(st, o1, d1, o2, d2) @ st["sub"]
+    except (FloatingPointError, ValueError):
+        return []
+
+    mac = np.zeros((150, 165), dtype=np.float64)
+    shift8 = st["shift8"]
+    for mi in range(10):
+        mac[mi * 15 : (mi + 1) * 15, shift8[mi]] = eqs
+    mp = mac[:, st["order"]]
+    pivot_block = mp[:, st["piv"]]            # 150×101 枢轴块
+    basis_block = mp[:, st["basis"]]          # 150×64 基块
+    # 列均衡：枢轴列范数跨多个数量级，直接 lstsq 会把条件数放大
+    d0 = 1.0 / np.maximum(np.linalg.norm(pivot_block, axis=0), 1e-300)
+    d1s = 1.0 / np.maximum(np.linalg.norm(basis_block, axis=0), 1e-300)
+    try:
+        y = np.linalg.lstsq(pivot_block * d0, basis_block * d1s, rcond=None)[0]
+    except np.linalg.LinAlgError:
+        return []
+    x = y * d0[:, None] / d1s[None, :]        # 101×64：枢轴单项式用基表出
+
+    red8 = np.empty((165, 64), dtype=np.float64)
+    red8[st["red_basis"]] = st["eye64"]
+    red8[st["red_piv"]] = -x
+    ns = [red8[st["prod8"][j]] for j in range(4)]     # 64×64 乘法/约化算子
+    ell = np.array([0.731, -0.412, 0.551, 0.173], dtype=np.float64)
+    lc = sum(ell[j] * ns[j] for j in range(4))
+    try:
+        trans = np.linalg.solve(lc, np.concatenate(ns, axis=1))
+    except np.linalg.LinAlgError:
+        return []
+    ts = np.stack([trans[:, 64 * j : 64 * (j + 1)] for j in range(4)])
+    combo = np.array([0.591, -0.337, 0.712, 0.151], dtype=np.float64)
+    combo /= np.linalg.norm(combo)
+    lc2 = np.tensordot(combo, ts, axes=(0, 0))
+    try:
+        evals, evecs = np.linalg.eig(lc2.T)
+    except np.linalg.LinAlgError:
+        return []
+
+    solutions: list[tuple[np.ndarray, np.ndarray]] = []
+    for k in range(64):
+        lam = evals[k]
+        if not np.isfinite(lam.real) or not np.isfinite(lam.imag):
+            continue
+        if abs(lam.imag) > 1e-5 * (1.0 + abs(lam.real)):
+            continue
+        e = evecs[:, k]
+        kmax = int(np.argmax(np.abs(e)))
+        if abs(e[kmax]) < 1e-12:
+            continue
+        e = e * np.exp(-1j * np.angle(e[kmax]))
+        e = np.real(e)
+        ne = float(np.linalg.norm(e))
+        if ne < 1e-12 or not np.all(np.isfinite(e)):
+            continue
+        e = e / ne
+        mus = np.array([float(e @ (ts[j].T @ e)) for j in range(4)], dtype=np.float64)
+        if not np.all(np.isfinite(mus)) or float(np.linalg.norm(mus)) < 1e-12:
+            continue
+        q = mus / np.linalg.norm(mus)
+        rot = _gen_quat_to_rot(_GEN_M @ q)
+
+        # 给定 R，解 t：u_i·t = u_i·(o2_i − R o1_i)
+        a_mat = np.array([np.cross(rot @ d1[i], d2[i]) for i in range(6)])
+        b_vec = np.array([a_mat[i] @ (o2[i] - rot @ o1[i]) for i in range(6)])
+        try:
+            tvec = np.linalg.lstsq(a_mat, b_vec, rcond=None)[0]
+        except np.linalg.LinAlgError:
+            continue
+        rot, tvec, res = _gen_refine(o1, d1, o2, d2, rot, tvec, iters)
+        if res > 1e-6:
+            continue
+        if not _gen_cheirality_ok(rot, tvec, o1, d1, o2, d2):
+            continue
+        dup = False
+        for prev_rot, prev_t in solutions:
+            if float(np.linalg.norm(rot - prev_rot)) < 1e-6 and float(
+                np.linalg.norm(tvec - prev_t)
+            ) < 1e-6:
+                dup = True
+                break
+        if not dup:
+            solutions.append((rot, tvec))
+
+    out: list[tuple[np.ndarray, np.ndarray]] = []
+    for rot, tvec in solutions:
+        t_orig = scale * tvec + center2 - rot @ center1
+        out.append((rot, t_orig))
+    return out

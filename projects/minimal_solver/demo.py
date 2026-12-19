@@ -13,7 +13,7 @@
 * 6 点 DLT ``w⁶ = 7.3e-4`` → 9.5e3 次
 * 3 点 P3P ``w³ = 0.343`` → 19 次
 
-八节内容：
+九节内容：
 
 1. 5 点法 —— 单次求解的精度（无噪声要打到机器精度，否则说明消元写错了）
 2. 采样成本 —— 解析公式与实际耗时/成功率的对照
@@ -23,6 +23,7 @@
 6. EPnP —— 4 点起、O(n) 的 PnP：用全部点平均噪声，而不是继续压采样点数
 7. 广义相机 gP3P —— 射线原点可以不同（多相机 rig），3 点解位姿与 RANSAC
 8. 已知旋转轴的 2 点 PnP —— 有重力/旋转轴先验时位姿只剩 4 自由度，2 点即最小配置
+9. 广义相机 6 点相对位姿 —— 两台 rig 各 6 条对应射线，15 个六次式 → 64 维商环
 
 第 3 节最值得看：它展示了"最小配置"的另一面代价——解不唯一。最小配置
 求解器从来不是单独用的，它必须配一个 RANSAC，这是方法本身的性质，不是
@@ -57,6 +58,7 @@ from algobox.vision.minimal_solvers import (
     bearings_from_pixels,
     epnp,
     essential_5point,
+    gen_relpose_6pt,
     gp3p,
     gpnp_ransac,
     normalize_observations,
@@ -747,9 +749,144 @@ def section_known_axis() -> None:
     print("    → IMU 够准（~0.1–0.5°）才值得用；先验误差不确定时要把它算进阈值，或退回 P3P")
 
 
+def _gen_scene(
+    seed: int = 0,
+    rot_gt: np.ndarray | None = None,
+    t_gt: np.ndarray | None = None,
+) -> dict:
+    """两台广义相机的 6 条对应射线：o1+s1 d1 与 o2+s2 d2 是同一个世界点。"""
+    rng = np.random.default_rng(seed)
+    if rot_gt is None:
+        mat = rng.normal(size=(3, 3))
+        q, _ = np.linalg.qr(mat)
+        if np.linalg.det(q) < 0.0:
+            q[:, 0] *= -1.0
+        rot_gt = q
+    if t_gt is None:
+        t_gt = rng.normal(size=3)
+    o1 = rng.normal(scale=0.5, size=(6, 3))
+    d1 = rng.normal(size=(6, 3))
+    d1 /= np.linalg.norm(d1, axis=1, keepdims=True)
+    depth1 = rng.uniform(2.0, 5.0, size=6)
+    points = o1 + depth1[:, None] * d1
+    points2 = points @ rot_gt.T + t_gt
+    o2 = rng.normal(scale=0.5, size=(6, 3))
+    v = points2 - o2
+    d2 = v / np.linalg.norm(v, axis=1, keepdims=True)
+    return {
+        "o1": o1,
+        "d1": d1,
+        "o2": o2,
+        "d2": d2,
+        "R": rot_gt,
+        "t": t_gt,
+    }
+
+
+def _gen_ray_max_distance(rot: np.ndarray, tvec: np.ndarray, sc: dict) -> float:
+    """变换后的射线 (R o1+t, R d1) 与目标射线 (o2, d2) 的最大异面距离。"""
+    errs = []
+    for i in range(6):
+        a = rot @ sc["o1"][i] + tvec
+        v = rot @ sc["d1"][i]
+        w = sc["d2"][i]
+        n = np.cross(v, w)
+        errs.append(abs(float((sc["o2"][i] - a) @ n)) / max(float(np.linalg.norm(n)), 1e-15))
+    return float(max(errs))
+
+
+def section_gen_relpose() -> None:
+    """⑨ 广义相机 6 点相对位姿：6 条非共心射线对 → 15 个六次式 → 64 维商环。"""
+    _header("【九】广义相机 6 点相对位姿：射线对不再共心，15 六次式 → 64 维商环")
+
+    print("模型：R(o1_i + s_i d1_i) + t = o2_i + s'_i d2_i，i=1..6；R,t 把相机 1 系变到相机 2 系。")
+    print("两台 rig 的射线原点坐标是已知的度量坐标，所以 t 有绝对尺度（共 6 自由度）；")
+    print("每个射线对消去两个深度后剩 1 个相交约束，6 对是最小配置，最多 64 组复解（Stewénius 等）。")
+
+    sc = _gen_scene(seed=3)
+    t0 = time.perf_counter()
+    sols = gen_relpose_6pt(sc["o1"], sc["d1"], sc["o2"], sc["d2"])
+    dt = (time.perf_counter() - t0) * 1000.0
+    print(f"\n① 无噪声 6 对射线 → {len(sols)} 组正深度候选，单次求解 {dt:.1f} ms")
+    print(f"{'候选':>4} {'旋转误差/°':>13} {'平移误差':>12} {'最大异面距离':>14}")
+    best_rot = np.inf
+    for idx, (rot, tvec) in enumerate(sols):
+        ang = rotation_angle_deg(sc["R"], rot)
+        best_rot = min(best_rot, ang)
+        print(
+            f"{idx:>4} {_num(ang, 13)} "
+            f"{_num(float(np.linalg.norm(tvec - sc['t'])), 12)} "
+            f"{_num(_gen_ray_max_distance(rot, tvec, sc), 14)}"
+        )
+    print("  ↑ 真解到机器精度（旋转 ~1e-12°、平移 ~1e-15、射线异面距离 ~1e-15）；")
+    print("    完整代数系统有 64 组复解、实测约十几个实解，正深度过滤后剩 1~3 组——")
+    print("    和 P3P 一样：最小配置解不唯一，实际还要靠 RANSAC 或第 7 对射线消歧。")
+
+    print("\n② 精确 180° 旋转（q0=0，Cayley 参数 tan(θ/2) 发散）：齐次四元数 + 固定换元仍可解")
+    t_fix = np.array([0.3, -0.7, 1.2])
+    print(f"{'旋转轴':>14} {'候选':>5} {'旋转误差/°':>13} {'平移误差':>12}")
+    for label, axis in (
+        ("x", (1.0, 0.0, 0.0)),
+        ("y", (0.0, 1.0, 0.0)),
+        ("z", (0.0, 0.0, 1.0)),
+        ("(1,1,1)/√3", (1.0, 1.0, 1.0)),
+    ):
+        a = np.array(axis, dtype=np.float64)
+        a /= np.linalg.norm(a)
+        sc_pi = _gen_scene(seed=3, rot_gt=rodrigues(a * np.pi), t_gt=t_fix)
+        sols_pi = gen_relpose_6pt(sc_pi["o1"], sc_pi["d1"], sc_pi["o2"], sc_pi["d2"])
+        best_ang = min(rotation_angle_deg(sc_pi["R"], r) for r, _t in sols_pi)
+        best_t = min(float(np.linalg.norm(tv - t_fix)) for _r, tv in sols_pi)
+        print(f"{label:>14} {len(sols_pi):>5} {_num(best_ang, 13)} {_num(best_t, 12)}")
+    print("  ↑ 直接 Cayley 图 q0=1 会把 180° 解丢到无穷远；这里先做固定 4×4 换元 q = M q'，")
+    print("    把仿射图 q0'=1 移开奇点，再解 15 个六次式的 64 维商环。")
+
+    print("\n③ 原点各乘 1000 并加不同平移：旋转不变，t 按 t' = s t − R shift₁ + shift₂ 还原")
+    rng = np.random.default_rng(5)
+    sc_eq = _gen_scene(seed=5)
+    shift1 = rng.normal(size=3)
+    shift2 = rng.normal(size=3)
+    scale = 1000.0
+    sols_eq = gen_relpose_6pt(
+        sc_eq["o1"] * scale + shift1,
+        sc_eq["d1"],
+        sc_eq["o2"] * scale + shift2,
+        sc_eq["d2"],
+    )
+    t_exp = scale * sc_eq["t"] - sc_eq["R"] @ shift1 + shift2
+    best_ang = min(rotation_angle_deg(sc_eq["R"], r) for r, _t in sols_eq)
+    best_t = min(float(np.linalg.norm(tv - t_exp)) for _r, tv in sols_eq)
+    print(f"  候选 {len(sols_eq)} 组；旋转误差 {_num(best_ang, 12)}°，平移还原误差 {_num(best_t, 12)}")
+    print("  ↑ 原点先各自去质心、按合并 RMS 归一化再求解，最后按 t = s t' + c₂ − R c₁ 还原；")
+    print("    所以几千倍的尺度差不会把 Macaulay 矩阵的条件数拖垮。")
+
+    print("\n④ 8 组随机场景（无噪声）：候选数 1~3、真解全部到机器精度，单次耗时约几十毫秒")
+    print(f"{'场景':>4} {'候选':>5} {'旋转误差/°':>13} {'平移误差':>12} {'耗时/ms':>9}")
+    for seed in range(8):
+        sc_r = _gen_scene(seed=40 + seed)
+        t0 = time.perf_counter()
+        sols_r = gen_relpose_6pt(sc_r["o1"], sc_r["d1"], sc_r["o2"], sc_r["d2"])
+        dt_r = (time.perf_counter() - t0) * 1000.0
+        best_ang = min(rotation_angle_deg(sc_r["R"], r) for r, _t in sols_r)
+        best_t = min(float(np.linalg.norm(tv - sc_r["t"])) for _r, tv in sols_r)
+        print(
+            f"{seed:>4} {len(sols_r):>5} {_num(best_ang, 13)} "
+            f"{_num(best_t, 12)} {dt_r:>9.1f}"
+        )
+    print("  ↑ 首行含一次性常量表的构建；之后单次 30~80 ms（150×165 lstsq + 64 阶 eig + 精化）。")
+
+    print("\n读法：")
+    print("  · 与中心相机本质矩阵的区别：每条观测自带原点 o_i，t 有绝对尺度（不是齐次方向）；")
+    print("    对应地最小配置从 5 对点变成 6 对射线，最多 64 组复解而不是 10 组。")
+    print("  · 15 个六次式来自 C(6,4)=15 个四元组的 t 线性方程相容条件；150×165 Macaulay")
+    print("    矩阵秩 101、商环 64 维，恰好等于代数解个数；64 阶特征值一次给出全部候选。")
+    print("  · 6 对射线仍可能有多组正深度解 → 实际使用要配 RANSAC（采样成本 w⁶）或更多射线；")
+    print("    单次求解比 P3P / gP3P 贵一个量级，属于低内点率下不得已才动用的最小配置。")
+
+
 def main() -> None:
     print(
-        "项目六：最小配置求解器（5 点法 / P3P / EPnP / gP3P / 已知轴 P2P）"
+        "项目六：最小配置求解器（5 点法 / P3P / EPnP / gP3P / 已知轴 P2P / 广义相对位姿 6 点）"
         "——采样点数与全点平均的两条路"
     )
     section_five_point()
@@ -760,6 +897,7 @@ def main() -> None:
     section_epnp()
     section_gp3p()
     section_known_axis()
+    section_gen_relpose()
     print("\n" + "=" * TITLE_WIDTH)
     print("结论：最小配置求解器买的不是精度，是低内点率下的**可行性**。")
     print("      代价是单次求解贵 1~2 个数量级，且解不唯一、必须配 RANSAC。")

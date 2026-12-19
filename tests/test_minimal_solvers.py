@@ -14,6 +14,9 @@
 * 已知旋转轴 P2P（``pnp_known_axis*``）：无噪声精确复原；每个候选必须精确满足
   先验 ``R w = c`` 与两点射线约束；P3P 的解集里只有真解满足先验（先验消歧）；
   精化后先验严格成立且误差下降。
+* 广义相机 6 点相对位姿（``gen_relpose_6pt``）：无噪声精确复原，且精确 180°
+  旋转（Cayley 奇点）也必须能解；候选必须正深度、两射线实际相交、旋转合法，
+  解数 ≤64。
 
 运行：``python -m unittest tests.test_minimal_solvers -v``
 """
@@ -32,6 +35,7 @@ from algobox.vision.geometry import (
 from algobox.vision.minimal_solvers import (
     bearings_from_pixels,
     essential_5point,
+    gen_relpose_6pt,
     gp3p,
     gpnp_ransac,
     gpnp_refine,
@@ -960,6 +964,159 @@ class TestKnownAxisPnp(unittest.TestCase):
         self.assertEqual(float(rms), float("inf"))
         self.assertEqual(rot.shape, (3, 3))
         self.assertEqual(tvec.shape, (3,))
+
+
+class TestGenRelpose6pt(unittest.TestCase):
+    """广义相机 6 点相对位姿：两台 rig 各 6 条对应射线，最多 64 组复解。"""
+
+    def _scene(self, rot: np.ndarray | None = None, tvec: np.ndarray | None = None, seed: int = 3):
+        rng = np.random.default_rng(seed)
+        rot = rodrigues(np.array([0.2, -0.1, 0.3])) if rot is None else rot
+        tvec = np.array([0.3, -0.7, 1.2]) if tvec is None else tvec
+        p1 = rng.normal(scale=0.5, size=(6, 3))
+        d1 = rng.normal(size=(6, 3))
+        d1 /= np.linalg.norm(d1, axis=1, keepdims=True)
+        s1 = rng.uniform(2.0, 5.0, size=6)
+        x = p1 + s1[:, None] * d1
+        x2 = x @ rot.T + tvec
+        p2 = rng.normal(scale=0.5, size=(6, 3))
+        v = x2 - p2
+        d2 = v / np.linalg.norm(v, axis=1, keepdims=True)
+        return {
+            "origins1": p1,
+            "directions1": d1,
+            "origins2": p2,
+            "directions2": d2,
+            "R": rot,
+            "t": tvec,
+        }
+
+    def _best_errors(self, sols, sc):
+        best_rot = min(_rotation_angle_deg(sc["R"], r) for r, _t in sols)
+        best_t = min(float(np.linalg.norm(t - sc["t"])) for _r, t in sols)
+        return best_rot, best_t
+
+    def _assert_candidates_fit(self, sols, sc: dict) -> None:
+        o1, d1 = sc["origins1"], sc["directions1"]
+        o2, d2 = sc["origins2"], sc["directions2"]
+        for rot, tvec in sols:
+            self.assertAlmostEqual(float(np.linalg.det(rot)), 1.0, places=10)
+            np.testing.assert_allclose(rot @ rot.T, np.eye(3), atol=1e-10)
+            for i in range(6):
+                mat = np.stack([rot @ d1[i], -d2[i]], axis=1)
+                w = o2[i] - rot @ o1[i] - tvec
+                depths = np.linalg.lstsq(mat, w, rcond=None)[0]
+                self.assertTrue(np.all(depths > 0.0), "正深度过滤漏掉了负深度解")
+                self.assertLess(
+                    float(np.linalg.norm(mat @ depths - w)),
+                    1e-6 * max(1.0, float(np.linalg.norm(w))),
+                )
+
+    def test_exact_recovery_and_nonunit_directions(self) -> None:
+        """无噪声 6 条对应射线必须精确复原 R、t；方向不要求预先单位化。"""
+        sc = self._scene(seed=3)
+        sols = gen_relpose_6pt(
+            sc["origins1"], sc["directions1"], sc["origins2"], sc["directions2"]
+        )
+        self.assertGreaterEqual(len(sols), 1)
+        self.assertLessEqual(len(sols), 64, "广义相对位姿最多 64 组复解")
+        best_rot, best_t = self._best_errors(sols, sc)
+        self.assertLess(best_rot, 1e-6, f"旋转误差 {best_rot:.2e}°")
+        self.assertLess(best_t, 1e-6, f"平移误差 {best_t:.2e}")
+        self._assert_candidates_fit(sols, sc)
+
+        scaled_dirs1 = sc["directions1"] * np.linspace(0.3, 4.0, 6)[:, None]
+        scaled_dirs2 = sc["directions2"] * np.linspace(3.0, 0.2, 6)[:, None]
+        sols2 = gen_relpose_6pt(
+            sc["origins1"], scaled_dirs1, sc["origins2"], scaled_dirs2
+        )
+        best_rot2, best_t2 = self._best_errors(sols2, sc)
+        self.assertLess(best_rot2, 1e-6)
+        self.assertLess(best_t2, 1e-6)
+
+    def test_exact_180_degree_rotations(self) -> None:
+        """精确 180° 旋转（Cayley 参数奇点）必须可解：固定换元把仿射图移开。"""
+        axes = (
+            np.array([1.0, 0.0, 0.0]),
+            np.array([0.0, 1.0, 0.0]),
+            np.array([0.3, 0.4, 0.5]) / np.linalg.norm([0.3, 0.4, 0.5]),
+        )
+        for axis in axes:
+            rot_pi = rodrigues(axis * np.pi)
+            sc = self._scene(rot=rot_pi, tvec=np.array([0.3, -0.7, 1.2]), seed=3)
+            sols = gen_relpose_6pt(
+                sc["origins1"], sc["directions1"], sc["origins2"], sc["directions2"]
+            )
+            self.assertGreaterEqual(len(sols), 1)
+            best_rot, best_t = self._best_errors(sols, sc)
+            self.assertLess(best_rot, 1e-6, f"180° 轴 {axis}: 旋转误差 {best_rot:.2e}°")
+            self.assertLess(best_t, 1e-6, f"180° 轴 {axis}: 平移误差 {best_t:.2e}")
+
+    def test_scale_offset_equivariance(self) -> None:
+        """两台相机原点各自缩放 + 平移：旋转不变，t 按 t'=s t − R shift1 + shift2 变。"""
+        sc = self._scene(seed=5)
+        rng = np.random.default_rng(5)
+        shift1 = rng.normal(size=3)
+        shift2 = rng.normal(size=3)
+        scale = 1000.0
+        sols = gen_relpose_6pt(
+            sc["origins1"] * scale + shift1,
+            sc["directions1"],
+            sc["origins2"] * scale + shift2,
+            sc["directions2"],
+        )
+        self.assertGreaterEqual(len(sols), 1)
+        t_exp = scale * sc["t"] - sc["R"] @ shift1 + shift2
+        best_rot = min(_rotation_angle_deg(sc["R"], r) for r, _t in sols)
+        best_t = min(float(np.linalg.norm(t - t_exp)) for _r, t in sols)
+        self.assertLess(best_rot, 1e-6)
+        self.assertLess(best_t, 1e-5 * max(1.0, float(np.linalg.norm(t_exp))))
+
+    def test_permutation_invariance(self) -> None:
+        """对应点顺序打乱不改变解集（只验证真解仍被精确恢复）。"""
+        sc = self._scene(seed=7)
+        order = np.array([3, 0, 5, 1, 4, 2])
+        sols = gen_relpose_6pt(
+            sc["origins1"][order],
+            sc["directions1"][order],
+            sc["origins2"][order],
+            sc["directions2"][order],
+        )
+        self.assertGreaterEqual(len(sols), 1)
+        best_rot, best_t = self._best_errors(sols, sc)
+        self.assertLess(best_rot, 1e-6)
+        self.assertLess(best_t, 1e-6)
+
+    def test_degenerate_configuration_returns_empty(self) -> None:
+        """所有射线方向相同时约束退化，应优雅返回空列表而不是抛异常或返回垃圾。"""
+        rng = np.random.default_rng(0)
+        o1 = rng.normal(size=(6, 3))
+        o2 = rng.normal(size=(6, 3))
+        d = np.tile(np.array([[0.0, 0.0, 1.0]]), (6, 1))
+        self.assertEqual(gen_relpose_6pt(o1, d, o2, d), [])
+
+    def test_invalid_inputs_raise(self) -> None:
+        sc = self._scene(seed=2)
+        o1, d1, o2, d2 = (
+            sc["origins1"],
+            sc["directions1"],
+            sc["origins2"],
+            sc["directions2"],
+        )
+        with self.assertRaises(ValueError):
+            gen_relpose_6pt(o1[:5], d1[:5], o2[:5], d2[:5])
+        with self.assertRaises(ValueError):
+            gen_relpose_6pt(o1, d1[:, :2], o2, d2)
+        bad = o2.copy()
+        bad[0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            gen_relpose_6pt(o1, d1, bad, d2)
+        bad_dir = d1.copy()
+        bad_dir[1] = 0.0
+        with self.assertRaises(ValueError):
+            gen_relpose_6pt(o1, bad_dir, o2, d2)
+        with self.assertRaises(ValueError):
+            gen_relpose_6pt(o1, d1, o2, d2, iters=-1)
 
 
 class TestSamplingFormula(unittest.TestCase):
