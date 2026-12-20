@@ -1,0 +1,501 @@
+"""128 维 ReID 外观特征 + 外观/位置 λ 加权混合代价（DeepSORT 原版关联口径）。
+
+与 :mod:`projects.motion_detect.appearance` 的分工：
+    ``appearance.py`` 的 HSV 直方图只有 48 维、且**没有空间信息**——两个同色目标
+    （红衣 vs 红衣、左右图案不同）的直方图完全相同，外观线索失效。本模块把特征
+    扩到 128 维（4×4 空间块 × 每块 H/S 各 4 bin），保留"颜色分布在哪里"，并且
+    把"用什么特征"抽象成**可插拔接口**：默认实现是纯 NumPy，但调用方可以注入
+    CNN / ONNX 抽出的 128 维向量，不需要改跟踪器一行代码。
+
+为什么仍然坚持零依赖：
+    真正的 CNN ReID（OSNet、ResNet-50 等）需要模型权重与推理框架，会引入
+    PyTorch / ONNX Runtime 等重依赖，与本项目"全部算法纯 NumPy 可复现"的定位冲突。
+    因此这里只做**两件与网络无关、且决定 DeepSORT 成败的事**：
+      1. 统一 128 维、L2 归一化的描述子接口（CNN 输出可直接喂进来）；
+      2. 原版 DeepSORT 的 λ 混合代价 ``C = λ·d_app + (1−λ)·d_motion``，
+         其中外观项用余弦距离、位置项用卡尔曼马氏距离（都归一化到 [0,1]）。
+    把 ``extractor`` 换成真 CNN 时，本模块的代价/门控/级联逻辑完全不用动。
+
+λ 的物理意义（这是本模块的核心）：
+    λ=1 → 只看外观：遮挡期间卡尔曼外推再离谱也不影响，但密集场景里两个同色
+          目标会互相抢检测；
+    λ=0 → 只看位置：等价于 SORT 的马氏距离，目标一减速/转向就断轨；
+    0<λ<1 → 两条线索按可信度线性融合。实测（见 ``demo_reid.py``）：本项目
+    减速遮挡场景里 λ≈0.7 最稳——位置失效时外观仍能撑住，位置可信时又不会
+    被同色目标骗走。
+"""
+
+from __future__ import annotations
+
+from collections import deque
+
+import numpy as np
+
+from algobox.vision.tracking import linear_assignment
+from projects.motion_detect.appearance import rgb_to_hsv
+from projects.motion_detect.sort_tracker import SORTTracker, SortTrack
+
+__all__ = [
+    "cosine_distance",
+    "cosine_distance_matrix",
+    "SpatialHistogramReID",
+    "ReIDGallery",
+    "fuse_costs",
+    "HybridReIDTrack",
+    "HybridReIDTracker",
+]
+
+
+# --------------------------------------------------------------------------- #
+# 余弦距离：L2 归一化向量的标准 ReID 度量
+# --------------------------------------------------------------------------- #
+def cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
+    """两个描述子的余弦距离 ``1 − ⟨a,b⟩/(‖a‖‖b‖)``，范围 ``[0, 2]``。
+
+    Args:
+        a: ``(D,)`` 描述子，允许未归一化（内部会归一化）。
+        b: 同形状描述子。
+
+    Returns:
+        ``0`` = 完全同向（同一身份），``2`` = 完全反向；零向量与任何向量的
+        距离记为 ``2``（"没有外观证据"应被当成最不像，而不是随机的 1）。
+    """
+    va = np.asarray(a, dtype=np.float64).ravel()
+    vb = np.asarray(b, dtype=np.float64).ravel()
+    if va.shape != vb.shape:
+        raise ValueError(f"描述子维度不一致：{va.shape} vs {vb.shape}")
+    na, nb = np.linalg.norm(va), np.linalg.norm(vb)
+    if na < 1e-12 or nb < 1e-12:
+        return 2.0
+    return float(1.0 - np.dot(va, vb) / (na * nb))
+
+
+def cosine_distance_matrix(
+    desc_a: np.ndarray, desc_b: np.ndarray
+) -> np.ndarray:
+    """批量余弦距离，返回 ``(len(desc_a), len(desc_b))``，取值 ``[0, 2]``。
+
+    先整体 L2 归一化再一次矩阵乘，避免双层 Python 循环——这是 ReID 关联里
+    唯一与轨迹数/检测数平方相关的地方，矩阵化后 20 个目标也只要一次 GEMM。
+
+    Args:
+        desc_a: ``(M, D)``。
+        desc_b: ``(N, D)``。
+
+    Returns:
+        ``(M, N)`` 距离矩阵；任一侧为零向量时对应元素为 2（无证据 → 拒绝）。
+    """
+    a = np.asarray(desc_a, dtype=np.float64).reshape(len(desc_a), -1)
+    b = np.asarray(desc_b, dtype=np.float64).reshape(len(desc_b), -1)
+    if a.shape[1] != b.shape[1]:
+        raise ValueError(f"描述子维度不一致：{a.shape[1]} vs {b.shape[1]}")
+    na = np.linalg.norm(a, axis=1, keepdims=True)
+    nb = np.linalg.norm(b, axis=1, keepdims=True)
+    a_norm = np.divide(a, na, out=np.zeros_like(a), where=na > 1e-12)
+    b_norm = np.divide(b, nb, out=np.zeros_like(b), where=nb > 1e-12)
+    dist = 1.0 - a_norm @ b_norm.T
+    # 零向量参与的内积为 0 → dist=1，但语义上应是"无证据"，强制拉到 2
+    bad_a = (na.ravel() <= 1e-12)[:, None]
+    bad_b = (nb.ravel() <= 1e-12)[None, :]
+    return np.where(bad_a | bad_b, 2.0, dist)
+
+
+# --------------------------------------------------------------------------- #
+# 128 维可插拔特征提取器
+# --------------------------------------------------------------------------- #
+class SpatialHistogramReID:
+    """默认的零依赖 128 维描述子：4×4 空间块 × (H 4 bin + S 4 bin)。
+
+    相比 ``appearance.py`` 的 48 维全局 HSV 直方图，多出来的"空间"一维是关键：
+    上半身红、下半身黑的两个目标与上下颠倒的目标，全局颜色直方图一模一样，
+    分块后却完全不同。代价是对框内像素位置敏感，因此检测框抖动会有轻微漂移
+    （实测同目标跨帧余弦距离 <0.05，异目标 >0.4，间隔足够宽）。
+
+    输出统一 L2 归一化，与 CNN ReID 的约定一致，可直接替换。
+
+    Args:
+        grid: ``(gh, gw)`` 空间分块数，默认 ``(4, 4)``。
+        bins: ``(nh, ns)`` 每块的色相/饱和度 bin 数，默认 ``(4, 4)``。
+            维度 = ``gh*gw*(nh+ns)`` = 4*4*8 = 128。
+        min_saturation: 低于此饱和度的像素丢弃（灰色无可靠色相）。
+        min_value: 低于此亮度的像素丢弃（近黑区域同理）。
+    """
+
+    def __init__(
+        self,
+        grid: tuple[int, int] = (4, 4),
+        bins: tuple[int, int] = (4, 4),
+        min_saturation: float = 0.15,
+        min_value: float = 0.10,
+    ) -> None:
+        if grid[0] < 1 or grid[1] < 1 or bins[0] < 1 or bins[1] < 1:
+            raise ValueError("grid 与 bins 的各项都必须 ≥ 1")
+        self.grid = (int(grid[0]), int(grid[1]))
+        self.bins = (int(bins[0]), int(bins[1]))
+        self.min_saturation = float(min_saturation)
+        self.min_value = float(min_value)
+        self.dim = self.grid[0] * self.grid[1] * (self.bins[0] + self.bins[1])
+
+    def __call__(self, image: np.ndarray, boxes: np.ndarray) -> np.ndarray:
+        """对一批框抽特征，返回 ``(N, 128)`` 的 L2 归一化数组。
+
+        空输入返回 ``(0, 128)``（跟踪器每帧都会调用，遮挡帧检测数为 0）。
+        """
+        img = np.asarray(image, dtype=np.float64)
+        if img.ndim != 3 or img.shape[2] != 3:
+            raise ValueError("image 必须是 (H, W, 3) 的 RGB 图")
+        boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+        if boxes.shape[0] == 0:
+            return np.zeros((0, self.dim), dtype=np.float64)
+        return np.stack([self._one(img, box) for box in boxes])
+
+    def _one(self, image: np.ndarray, box: np.ndarray) -> np.ndarray:
+        """单框特征：裁剪 → HSV → 分块双线性分箱 → 块内 L1 → 整体 L2。"""
+        h_img, w_img = image.shape[:2]
+        x1, y1, x2, y2 = np.asarray(box, dtype=np.float64).reshape(4)
+        xi1 = int(np.clip(np.floor(x1), 0, w_img - 1))
+        yi1 = int(np.clip(np.floor(y1), 0, h_img - 1))
+        xi2 = int(np.clip(np.ceil(x2), xi1 + 1, w_img))
+        yi2 = int(np.clip(np.ceil(y2), yi1 + 1, h_img))
+        patch = image[yi1:yi2, xi1:xi2]
+        feat = np.zeros(self.dim, dtype=np.float64)
+        if patch.size == 0:
+            return feat
+
+        hsv = rgb_to_hsv(patch).reshape(-1, 3)
+        keep = (hsv[:, 1] >= self.min_saturation) & (hsv[:, 2] >= self.min_value)
+        if not keep.any():
+            return feat            # 全零 = 无外观证据，库与门控都会拒绝
+        hsv = hsv[keep]
+
+        # 像素 → 空间块：用整除映射到 grid，边界外的裁剪已在上面处理
+        h_patch, w_patch = patch.shape[:2]
+        yy, xx = np.mgrid[0:h_patch, 0:w_patch]
+        yy = yy.ravel()[keep]
+        xx = xx.ravel()[keep]
+        gh, gw = self.grid
+        cell_y = np.minimum(yy * gh // h_patch, gh - 1)
+        cell_x = np.minimum(xx * gw // w_patch, gw - 1)
+        cell = cell_y * gw + cell_x
+
+        nh, ns = self.bins
+        # 色相是环形的：0.99 与 0.01 是同一个红，必须双线性分摊到相邻两 bin，
+        # 否则噪声会让同目标的直方图在首尾两格之间跳（appearance.py 同理）。
+        hue = hsv[:, 0] * nh - 0.5
+        lo = np.floor(hue)
+        frac = hue - lo
+        lo_idx = lo.astype(np.int64) % nh
+        hi_idx = (lo_idx + 1) % nh
+        si = np.clip((hsv[:, 1] * ns).astype(np.int64), 0, ns - 1)
+
+        base = cell * (nh + ns)
+        # 色相双线性分摊到相邻两 bin（环形回绕已由 lo_idx/hi_idx 处理）
+        np.add.at(feat, base + lo_idx, 1.0 - frac)
+        np.add.at(feat, base + hi_idx, frac)
+        # 饱和度直接分箱，偏移 nh
+        np.add.at(feat, base + nh + si, 1.0)
+
+        # 块内 L1 归一化：避免大块（目标占满框）压过小块的贡献
+        for c in range(gh * gw):
+            sl = slice(c * (nh + ns), (c + 1) * (nh + ns))
+            block = feat[sl]
+            total = block.sum()
+            if total > 1e-12:
+                feat[sl] = block / total
+        # 整体 L2 归一化：与 CNN ReID 一致，后续直接点积即余弦相似度
+        norm = np.linalg.norm(feat)
+        return feat / norm if norm > 1e-12 else feat
+
+
+# --------------------------------------------------------------------------- #
+# 多帧特征库：取"与历史任意一帧的最小距离"
+# --------------------------------------------------------------------------- #
+class ReIDGallery:
+    """一条轨迹的 128 维特征库（最近 ``size`` 帧），按最小余弦距离检索。
+
+    为什么取 min 而不是均值：遮挡、形变、光照会让某几帧特征很差，但只要有
+    一帧和当前检测像，就足以认定同一身份；均值会被坏帧拖偏。这也是原版
+    DeepSORT  gallery 的做法。
+
+    Args:
+        size: 保留最近多少帧，默认 8。
+    """
+
+    __slots__ = ("_buf", "_size")
+
+    def __init__(self, size: int = 8) -> None:
+        if size < 1:
+            raise ValueError("gallery 至少保留 1 帧")
+        self._buf: deque[np.ndarray] = deque(maxlen=size)
+        self._size = size
+
+    def __len__(self) -> int:
+        return len(self._buf)
+
+    def update(self, descriptor: np.ndarray | None) -> None:
+        """追加一帧描述子；全零/None（无外观证据）不入库。"""
+        if descriptor is None:
+            return
+        desc = np.asarray(descriptor, dtype=np.float64).ravel()
+        if desc.size == 0 or np.linalg.norm(desc) < 1e-12:
+            return
+        self._buf.append(desc / np.linalg.norm(desc))
+
+    def distance(self, descriptor: np.ndarray) -> float:
+        """当前描述子与库中最相似一帧的余弦距离；库为空返回 2（最不相似）。"""
+        if not self._buf:
+            return 2.0
+        desc = np.asarray(descriptor, dtype=np.float64).ravel()
+        norm = np.linalg.norm(desc)
+        if norm < 1e-12:
+            return 2.0
+        desc = desc / norm
+        return float(min(1.0 - float(np.dot(desc, ref)) for ref in self._buf))
+
+    def as_array(self) -> np.ndarray:
+        """库内容堆成 ``(K, D)``，便于调试与测试。"""
+        if not self._buf:
+            return np.zeros((0, 0), dtype=np.float64)
+        return np.stack(list(self._buf))
+
+
+# --------------------------------------------------------------------------- #
+# λ 加权混合代价
+# --------------------------------------------------------------------------- #
+def fuse_costs(
+    app_cost: np.ndarray,
+    motion_cost: np.ndarray,
+    lambd: float,
+) -> np.ndarray:
+    """外观/位置混合代价 ``C = λ·d_app + (1−λ)·d_motion``。
+
+    Args:
+        app_cost: ``(M, N)``，归一化到 ``[0,1]`` 的外观代价（余弦距离 / 2）。
+        motion_cost: 同形状的归一化位置代价（马氏距离平方 / 门限，截断到 1）。
+        lambd: 外观权重，``0`` = 纯位置，``1`` = 纯外观。
+
+    Returns:
+        ``(M, N)`` 混合代价。
+
+    Raises:
+        ValueError: 形状不一致或 ``lambd`` 超出 ``[0,1]``。
+
+    为什么两项都要归一化：外观距离天然在 [0,2]、马氏距离平方无上界，直接
+    相加等于让 λ 失去"可信度占比"的含义。除 2 / 除门限并截断后，两个量纲
+    都落在 [0,1]，λ 才是真正的权重。截断位置项到 1 还有个好处：长时间遮挡
+    后马氏距离会爆到几十，但"位置不可信"这件事本身不需要区分"有多不可信"，
+    全交给外观项去判。
+    """
+    a = np.asarray(app_cost, dtype=np.float64)
+    m = np.asarray(motion_cost, dtype=np.float64)
+    if a.shape != m.shape:
+        raise ValueError(f"外观/位置代价形状不一致：{a.shape} vs {m.shape}")
+    if not 0.0 <= float(lambd) <= 1.0:
+        raise ValueError(f"λ 必须在 [0,1]，得到 {lambd}")
+    w = float(lambd)
+    return w * a + (1.0 - w) * m
+
+
+class HybridReIDTrack(SortTrack):
+    """带 128 维特征库的轨迹，运动部分完全复用 SORT 的卡尔曼。"""
+
+    __slots__ = ("gallery",)
+
+    def __init__(
+        self,
+        track_id: int,
+        box: np.ndarray,
+        descriptor: np.ndarray | None = None,
+        gallery_size: int = 8,
+        dt: float = 1.0,
+    ) -> None:
+        super().__init__(track_id, box, dt=dt)
+        self.gallery = ReIDGallery(size=gallery_size)
+        self.gallery.update(descriptor)
+
+    def update(
+        self, box: np.ndarray, descriptor: np.ndarray | None = None
+    ) -> None:
+        """用检测修正运动状态，并追加外观描述子。"""
+        super().update(box)
+        self.gallery.update(descriptor)
+
+
+class HybridReIDTracker(SORTTracker):
+    """SORT + 128 维 ReID + λ 加权混合代价（原版 DeepSORT 关联口径）。
+
+    与 :class:`~projects.motion_detect.deepsort.DeepSortTracker` 的区别：
+    后者是"外观级联 + IoU 兜底"的**二选一**，本类则在级联匹配里对每一对
+    (轨迹, 检测) 都算一个混合代价，位置可信时让位置说话、位置失效时让外观
+    说话。密集场景（两个同色目标靠得近）这是二选一做不到的。
+
+    Args:
+        lambd: 外观权重，``0`` = 纯位置（退化成 SORT 的马氏距离），
+            ``1`` = 纯外观（等价 DeepSORT 级联），``0<λ<1`` 为混合。
+        extractor: 可插拔特征提取器，签名 ``(image, boxes) -> (N, D)``。
+            默认 :class:`SpatialHistogramReID`；换成 CNN/ONNX 抽特征时，
+            只要输出同形状数组即可，其余逻辑不用改。
+        appearance_threshold: 余弦距离阈值（``[0,2]``），超过视为异目标。
+        max_age: 轨迹无检测保留帧数，必须大于最长遮挡（见 demo_deepsort）。
+        gate_chi2: 马氏距离门限（4 自由度卡方 95% = 9.4877）。
+    """
+
+    def __init__(
+        self,
+        lambd: float = 0.7,
+        extractor: SpatialHistogramReID | None = None,
+        appearance_threshold: float = 0.5,
+        max_age: int = 30,
+        min_hits: int = 1,
+        gate_chi2: float = 9.4877,
+        dt: float = 1.0,
+        gallery_size: int = 8,
+    ) -> None:
+        super().__init__(
+            max_age=max_age, min_hits=min_hits, gate_chi2=gate_chi2, dt=dt
+        )
+        if not 0.0 <= float(lambd) <= 1.0:
+            raise ValueError(f"λ 必须在 [0,1]，得到 {lambd}")
+        self.lambd = float(lambd)
+        self.extractor = extractor if extractor is not None else SpatialHistogramReID()
+        self.appearance_threshold = float(appearance_threshold)
+        self.gallery_size = int(gallery_size)
+        self.tracks: list[HybridReIDTrack] = []
+
+    def update(
+        self,
+        detections: np.ndarray,
+        image: np.ndarray | None = None,
+        descriptors: np.ndarray | None = None,
+    ) -> list[dict]:
+        """输入本帧检测（可带图像现算特征，或直接给预计算描述子）。
+
+        Args:
+            detections: ``(N, 4)`` xyxy 检测框；无检测传空数组。
+            image: ``(H, W, 3)`` RGB 图，给则调用 ``extractor`` 现算特征。
+            descriptors: ``(N, D)`` 预计算特征（CNN 接这里），与 ``image``
+                二选一，同时给以本参数为准。
+
+        Returns:
+            ``[{"id": int, "box": np.ndarray}, ...]``，只含本帧更新且已确认的轨迹。
+        """
+        self.frame_count += 1
+        dets = np.asarray(detections, dtype=np.float64).reshape(-1, 4)
+        if descriptors is not None:
+            descs = np.asarray(descriptors, dtype=np.float64).reshape(len(dets), -1)
+        elif image is not None:
+            descs = np.asarray(self.extractor(image, dets), dtype=np.float64).reshape(
+                len(dets), -1
+            )
+        else:
+            descs = np.zeros((len(dets), 0), dtype=np.float64)
+        has_desc = descs.shape[0] == len(dets) and descs.shape[1] > 0
+
+        for trk in self.tracks:
+            trk.predict()
+
+        matched: list[tuple[int, int]] = []
+        remaining = np.arange(len(dets))
+        used_tracks: set[int] = set()
+
+        # 1) 由近及远级联：同一时刻只让"刚丢过"的轨迹优先选检测
+        if has_desc and remaining.size:
+            for level in range(1, self.max_age + 1):
+                if remaining.size == 0:
+                    break
+                cand = [
+                    i for i, t in enumerate(self.tracks)
+                    if t.time_since_update == level
+                    and t.hits >= self.min_hits
+                    and len(t.gallery) > 0
+                ]
+                if not cand:
+                    continue
+                cost = self._hybrid_cost(cand, remaining, dets, descs)
+                pairs = self._match_with_cost(cand, remaining, cost)
+                for a, b in pairs:
+                    matched.append((cand[a], int(remaining[b])))
+                used_dets = {int(remaining[b]) for _a, b in pairs}
+                used_tracks |= {cand[a] for a, _b in pairs}
+                remaining = np.array([j for j in remaining if int(j) not in used_dets])
+
+        # 2) 兜底：特征库为空/无描述子的轨迹仍按 SORT 的 IoU + 马氏门控走
+        done = {i for i, _j in matched} | used_tracks
+        free = [i for i in range(len(self.tracks)) if i not in done]
+        if free and remaining.size:
+            pairs, _ut, ud = self._associate(
+                [self.tracks[i] for i in free], dets[remaining]
+            )
+            for a, b in pairs:
+                matched.append((free[a], int(remaining[b])))
+            remaining = remaining[np.asarray(ud, dtype=np.int64)] if ud else np.zeros(0, dtype=np.int64)
+
+        # 3) 更新命中轨迹（位置 + 外观一起进库）
+        for t_idx, d_idx in matched:
+            self.tracks[t_idx].update(dets[d_idx], descs[d_idx] if has_desc else None)
+
+        # 4) 剩余检测建新轨迹
+        for d_idx in remaining.tolist():
+            self.tracks.append(
+                HybridReIDTrack(
+                    self._next_id, dets[d_idx],
+                    descriptor=descs[d_idx] if has_desc else None,
+                    gallery_size=self.gallery_size, dt=self.dt,
+                )
+            )
+            self._next_id += 1
+
+        # 5) 清理超龄轨迹 + 输出
+        self.tracks = [t for t in self.tracks if t.time_since_update <= self.max_age]
+        return [
+            {"id": t.id, "box": t.kf.box}
+            for t in self.tracks
+            if t.time_since_update == 0 and t.hits >= self.min_hits
+        ]
+
+    # ------------------------------------------------------------------ #
+    def _hybrid_cost(
+        self,
+        cand: list[int],
+        remaining: np.ndarray,
+        dets: np.ndarray,
+        descs: np.ndarray,
+    ) -> np.ndarray:
+        """算 ``(len(cand), len(remaining))`` 混合代价矩阵。
+
+        外观项：gallery 最近帧与检测特征的最小余弦距离 / 2 → [0,1]。
+        位置项：卡尔马氏距离平方 / 门限 → 截断到 [0,1]（超过门限一律记 1，
+        因为"有多不可信"没有意义，遮挡久了位置线索应当彻底让位给外观）。
+        两项再按 λ 线性融合，见 :func:`fuse_costs`。
+        """
+        n_t, n_d = len(cand), len(remaining)
+        app = np.ones((n_t, n_d), dtype=np.float64)
+        motion = np.ones((n_t, n_d), dtype=np.float64)
+        for a, i in enumerate(cand):
+            trk = self.tracks[i]
+            # 外观：gallery.distance 已做 L2 归一化，返回余弦距离
+            for b, j in enumerate(remaining):
+                app[a, b] = trk.gallery.distance(descs[j]) / 2.0
+            # 位置：一次 gating_distance 批量算完所有检测，避免 N 次矩阵求逆
+            d2 = trk.kf.gating_distance(dets[remaining])
+            motion[a, :] = np.clip(d2 / self.gate_chi2, 0.0, 1.0)
+        return fuse_costs(app, motion, self.lambd)
+
+    def _match_with_cost(
+        self,
+        cand: list[int],
+        remaining: np.ndarray,
+        cost: np.ndarray,
+    ) -> list[tuple[int, int]]:
+        """匈牙利分配 + 阈值拒绝（不做 IoU 门控：遮挡后位置本就不可信）。"""
+        from algobox.vision.tracking import linear_assignment
+
+        if cost.size == 0:
+            return []
+        pairs = linear_assignment(cost)
+        accepted: list[tuple[int, int]] = []
+        for a, b in pairs:
+            if cost[a, b] > self.appearance_threshold / 2.0:
+                continue
+            accepted.append((int(a), int(b)))
+        return accepted

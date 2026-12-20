@@ -15,6 +15,15 @@ from .pipeline import (
     temporal_median_background,
     track_sequence,
 )
+from .reid import (
+    HybridReIDTrack,
+    HybridReIDTracker,
+    ReIDGallery,
+    SpatialHistogramReID,
+    cosine_distance,
+    cosine_distance_matrix,
+    fuse_costs,
+)
 from .sort_tracker import SORTTracker, SortTrack
 from .synthetic import make_background, make_occlusion_sequence, make_sequence
 from .track_metrics import evaluate_tracking, format_tracking_table
@@ -41,6 +50,14 @@ __all__ = [
     "DeepSortTracker",
     "DeepSortTrack",
     "make_slowdown_clip",
+    # 128 维 ReID + λ 加权混合代价
+    "SpatialHistogramReID",
+    "ReIDGallery",
+    "cosine_distance",
+    "cosine_distance_matrix",
+    "fuse_costs",
+    "HybridReIDTrack",
+    "HybridReIDTracker",
     "make_occlusion_sequence",
     "evaluate_tracking",
     "format_tracking_table",

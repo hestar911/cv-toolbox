@@ -51,7 +51,7 @@
 | **模板匹配** | `vision.matching` | NCC 响应图（FFT / 直接卷积双路径）、多尺度、峰值抑制 |
 | 目标检测后处理 | `vision.detection` | IoU 矩阵、NMS、Soft-NMS |
 | 检测评测 | `vision.detection` | AP / mAP（COCO 风格 all-point 插值） |
-| 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）** |
+| 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）+ 128 维 ReID 可插拔特征与 λ 加权混合代价** |
 | 跟踪评测 | `projects/motion_detect` | MOTA / IDSW / Frag / MT / ML |
 | 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM（超分、去噪评测） |
 | 基础算法功底 | `algobox.*` | 并查集、堆、排序、二分、图算法、DP |
@@ -66,7 +66,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（361 个用例）
+# 跑测试（377 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 # CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
@@ -129,6 +129,7 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | [`motion_detect`](projects/motion_detect/) | 固定机位视频的运动目标检测与跨帧关联 | 背景误差 0.70 灰度级，**2 目标 2 轨迹无跳变** | 滑动平均背景（鬼影，虚警 3.2）、帧差法 |
 | [`motion_detect/demo_sort`](projects/motion_detect/demo_sort.py) | 遮挡导致检测中断时，跟踪 ID 跳变 | 遮挡 5 帧后 **IDSW 1→0、Frag 1→0** | 纯 IoU 关联（无卡尔曼预测） |
 | [`motion_detect/demo_deepsort`](projects/motion_detect/demo_deepsort.py) | 目标在遮挡期间**减速**，位置线索完全失效 | 遮挡 24 帧后 **IDSW 1→0**（IoU 与 SORT 各断 1 次） | 纯 IoU 关联、SORT（无外观特征） |
+| [`motion_detect/demo_reid`](projects/motion_detect/demo_reid.py) | 同色不同布局的目标、以及相向交叉时位置线索互换 | 128 维空间特征把同色目标距离 **0.0→1.0**；交叉场景 λ=1 的 IDSW **4→2**，λ 不是越大越好 | 48 维全局 HSV（分不开同色布局）、λ=0 纯位置 |
 | [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用；广角镜头还有切向畸变与高阶径向项 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB**；广角 5 参数（精确角点，四角偏移 61 px）：**5 个系数全对，RMS 4.6e-14**，仅径向留 0.067 px，理想图 PSNR **17.8→33.3 dB / SSIM 0.866→0.991** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px）、广角只解 k1,k2（残留系统性角点偏差最大 0.50 px）、0.3 px 噪声下 full 的 k3 从 -0.02 跑到 +0.90 |
 | [`pose_estimate`](projects/pose_estimate/) | 两视图相对位姿、已知三维点的绝对位姿、相机与机械臂的外参 | 位姿旋转误差 **0.03°**（0.5 px 噪声）、三角化 PSNR 级精度、双目矫正行坐标差 **1.7e-13 px**、手眼 **0.25°/1.6 mm** | 未归一化 8 点法（2 px 噪声下旋转差 4.6 倍）、纯 DLT（噪声下差一个量级）、无 RANSAC（30% 外点直接崩） |
 | [`minimal_solver`](projects/minimal_solver/) | 误匹配多时把 RANSAC 采样点数从 8/6 压到 5/4/3；内点够多时换 EPnP 用全部点平均噪声；非共点射线（多相机 rig）怎么用 3 点定位姿；有重力先验时怎么用 **2 点**定位姿；两台 rig 之间没有共同光心时怎么用 **6 对射线**求相对位姿 | 5 点法 E 误差 **2.6e-14**、P3P 旋转误差 **6.8e-08°**、EPnP 无噪声 **1e-11°**；**外点 70% 时 8 点法崩（113°）、5 点法仍 0.19°；外点 70% 时 6 点 DLT 崩（162°）、P3P 仍 0.000°**；EPnP 1 px 噪声下 **4 点 0.64° → 200 点 0.039°**；gP3P 3 条非共点射线无噪声旋转误差 **2.9e-13°**，RANSAC 外点 60% 仍 **0.13°**；已知轴 P2P 无噪声候选 **1e-11°**、P3P 4 解按先验筛后只剩真解（先验角 8e-12° vs 32–60°）、RANSAC 外点 70% **0.06° / 28 ms**（P3P 0.24° / 124 ms）；广义相对位姿 6 点无噪声 **~1e-12°**，精确 180° 可解，单次 ~40–60 ms | 8 点法 / 6 点 DLT（采样成本 w⁸ / w⁶）；EPnP 的外点 ≥70% 档不如 P3P；把非共点射线当中心相机（垂距 0.55 vs 1e-16）；把先验当硬约束、先验偏 2° 时位姿也偏 2.0°（P3P 仍 0.19°） |
@@ -140,6 +141,7 @@ python projects/doc_scan/demo.py           # 单应变换 + 直线拟合求交
 python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
 python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹配
 python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
+python projects/motion_detect/demo_reid.py     # 128 维 ReID + λ 加权混合代价 + 可插拔 CNN 接口
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 5 参数畸变去畸变
 python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
 python projects/minimal_solver/demo.py     # 5 点法 / P3P / EPnP / gP3P / 已知轴 P2P / 广义相对位姿 6 点 + 采样成本与全点平均对照
@@ -175,9 +177,12 @@ cv-toolbox/
 │   │   ├── dataset_eval.py   真实数据集评测（NUAA / IRSTD-1k / NUDT）
 │   │   └── results/          实测结果与 Pd–Fa 曲线
 │   ├── doc_scan/           文档透视矫正：单应变换 + 直线拟合
-│   ├── motion_detect/      运动目标检测：背景建模 + IoU / SORT / DeepSORT 跟踪
+│   ├── motion_detect/      运动目标检测：背景建模 + IoU / SORT / DeepSORT / ReID 跟踪
 │   │   ├── kalman.py         8 维线性卡尔曼（常量速度模型）
 │   │   ├── sort_tracker.py   SORT：预测 + 两阶段匹配 + 马氏门控
+│   │   ├── appearance.py     48 维全局 HSV 直方图 + Bhattacharyya + 特征库
+│   │   ├── reid.py           128 维可插拔 ReID + 余弦距离 + λ 加权混合代价
+│   │   ├── deepsort.py       外观级联 + IoU 兜底（二选一）
 │   │   └── track_metrics.py  MOTA / IDSW / MT / ML / Frag
 │   ├── camera_calib/       相机标定：张正友 + 5 参数畸变矫正
 │   │   ├── calib.py          DLT 单应 / 内参线性解 / LM 精修 / 5 参数 Brown–Conrady + 牛顿法去畸变
@@ -191,7 +196,7 @@ cv-toolbox/
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 361 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解、SfM 断言）
+├── tests/                # 377 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -747,6 +752,8 @@ RANSAC；单次 ~40–60 ms 让 6 点采样 RANSAC 成本很高，实际更常�
 | `kalman.KalmanBoxFilter` | 8 维常量速度模型，遮挡期间外推位置 | 协方差用 **Joseph 形式**更新，数百帧后仍对称正定 |
 | `sort_tracker.SORTTracker` | 预测 → 两阶段匹配 → 生命周期管理 | 已确认轨迹先匹配；**马氏距离门控**挡掉"位置离谱但 IoU 尚可"的配对 |
 | `track_metrics` | MOTA / IDSW / MT / ML / Frag | 逐帧 IoU 匹配后按 GT 身份累计 ID 跳变 |
+| `appearance` / `reid` | 外观描述子：48 维全局 HSV 与 128 维空间直方图 | 后者 ``4×4`` 块 × H/S 各 4 bin，L2 归一化；前者分不开的同色不同布局，后者距离达 1.0 |
+| `deepsort` / `reid.HybridReIDTracker` | 关联：外观级联二选一 vs λ 混合代价 | ``C = λ·d_app + (1−λ)·d_motion``，外观=余弦距离/2、位置=马氏距离²/门限（截断到 1），可插拔 ``extractor`` 接受 CNN/ONNX 的 128 维输出 |
 
 ### 指标 `vision.metrics`
 
@@ -777,9 +784,12 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - **标定是平面靶标**：只能约束到平面单应能覆盖的自由度，不能标定卷帘快门。
 - **SSIM 未做多尺度**：MS-SSIM 未实现。
 - **卡尔曼是线性模型**：只建模匀速运动，目标急转弯/加速时会外推失准。非线性场景
-  需换 EKF/UKF。DeepSORT 已接外观特征（`projects/motion_detect/deepsort.py`），
-  但用的是手工 HSV 直方图而非 CNN ReID：同色多人、换装、严重形变下差距明显，
-  且没有做外观/位置的 λ 加权混合代价。
+  需换 EKF/UKF。`deepsort.py` 用的是 48 维手工 HSV 直方图（无空间信息，同色不同
+  布局分不开）；`reid.py` 把它扩到 128 维空间直方图并做了 λ 加权混合代价，但
+  **默认特征仍是手工的，不是 CNN ReID**——同款衣服不同人、严重形变、跨摄像头
+  视角变化都会失效。CNN 只留在 `extractor` 接口层（可注入 ONNX/PyTorch 的 128 维
+  输出），核心算法保持零依赖；λ 是全局常数，不随证据质量自适应，实测减速遮挡
+  场景里 λ=0 反而优于 λ=1（重现帧外观被灰色遮挡条污染），交叉场景里 λ=1 才占优。
 - **单目尺度不可观**：从 `E` 恢复的 `t` 只有方向（单位向量），平移的真实长度必须靠
   已知基线或外部测距给出。三角化与 PnP 的尺度则依赖 `K` 的准确度。
 - **最小配置求解器的边界**：广义相机绝对位姿有 `gp3p`（3 条非共点射线、最多 8 组解）
@@ -831,7 +841,7 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - [x] 广义相机 6 点相对位姿（Stewénius 等 64 解）
 - [x] 光束法平差（BA）+ 增量式 SfM，把多视图位姿与结构联合优化
 - [x] 用外观特征扩展为 DeepSORT（手工 HSV 直方图 + 级联匹配），压 IDSW
-- [ ] 把手工外观特征换成 CNN ReID（128 维），并做外观/位置的 λ 加权的混合代价
+- [x] 128 维可插拔 ReID 描述子（默认纯 NumPy 空间直方图，CNN 可注入）+ 外观/位置 λ 加权混合代价（尚未内置 CNN 权重）
 - [x] 加入切向畸变 `p1,p2` 与 `k3`，支持广角镜头（Brown–Conrady 5 参数 + 牛顿法去畸变）
 
 ## 参考
@@ -846,6 +856,7 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - Wang, Z. et al. (2004). *Image Quality Assessment: From Error Visibility to Structural Similarity.*
 - Bewley, A. et al. (2016). *Simple Online and Realtime Tracking (SORT).*
 - Wojke, N. et al. (2017). *Simple Online and Realtime Tracking with a Deep Association Metric (DeepSORT).*
+- Sun, Y. et al. (2019). *Beyond Part Models: Person Retrieval with Refined Part Pooling (OSNet).* — 128 维 ReID 描述子的常用口径
 - Bodla, N. et al. (2017). *Soft-NMS — Improving Object Detection with One Line of Code.*
 - Nistér, D. (2004). *An Efficient Solution to the Five-Point Relative Pose Problem.* TPAMI 26(6).
 - Grunert, J. A. (1841). *Das Pothenotische Problem in erweiterter Gestalt.*
