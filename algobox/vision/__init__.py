@@ -28,7 +28,7 @@
 * :mod:`~algobox.vision.hough`       —— Hough 直线 / 圆检测
 * :mod:`~algobox.vision.matching`    —— NCC 模板匹配、多尺度、峰值提取
 * :mod:`~algobox.vision.detection`   —— IoU、NMS、Soft-NMS、AP/mAP
-* :mod:`~algobox.vision.metrics`     —— MSE/MAE/PSNR/SSIM
+* :mod:`~algobox.vision.metrics`     —— MSE/MAE/PSNR/SSIM/MS-SSIM
 * :mod:`~algobox.vision.tracking`    —— 匈牙利匹配、IoU 跟踪器
 """
 
@@ -102,7 +102,7 @@ from .minimal_solvers import (
     pnp_known_axis_refine,
     ransac_essential_5point,
 )
-from .metrics import evaluate_restoration, mae, mse, psnr, ssim
+from .metrics import evaluate_restoration, mae, ms_ssim, mse, psnr, ssim
 from .morphology import (
     bounding_boxes,
     closing,
@@ -224,6 +224,7 @@ __all__ = [
     "mae",
     "psnr",
     "ssim",
+    "ms_ssim",
     "evaluate_restoration",
     # tracking
     "linear_assignment",

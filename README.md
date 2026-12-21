@@ -53,7 +53,7 @@
 | 检测评测 | `vision.detection` | AP / mAP（COCO 风格 all-point 插值） |
 | 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）+ 128 维 ReID 可插拔特征与 λ 加权混合代价** |
 | 跟踪评测 | `projects/motion_detect` | MOTA / IDSW / Frag / MT / ML |
-| 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM（超分、去噪评测） |
+| 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM / **MS-SSIM**（5 级多尺度 l/c/s 分解，Wang 2003 权重；超分、去噪评测） |
 | 基础算法功底 | `algobox.*` | 并查集、堆、排序、二分、图算法、DP |
 
 > `algobox` 子包是配套的通用算法集合（零依赖），服务于"笔试/面试手撕"场景；
@@ -66,7 +66,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（377 个用例）
+# 跑测试（384 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 # CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
@@ -142,6 +142,7 @@ python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
 python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹配
 python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
 python projects/motion_detect/demo_reid.py     # 128 维 ReID + λ 加权混合代价 + 可插拔 CNN 接口
+python examples/demo_metrics.py                # PSNR / SSIM / MS-SSIM 对高频噪声、低频块交换、模糊的排序差异
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 5 参数畸变去畸变
 python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
 python projects/minimal_solver/demo.py     # 5 点法 / P3P / EPnP / gP3P / 已知轴 P2P / 广义相对位姿 6 点 + 采样成本与全点平均对照
@@ -165,7 +166,7 @@ cv-toolbox/
 │   │   ├── hough.py        Hough 直线 + 圆检测
 │   │   ├── matching.py     NCC 模板匹配（FFT/直接双路径）+ 多尺度
 │   │   ├── detection.py    IoU / NMS / AP / mAP
-│   │   ├── metrics.py      PSNR / SSIM
+│   │   ├── metrics.py      PSNR / SSIM / MS-SSIM（5 级多尺度）
 │   │   └── tracking.py     匈牙利匹配 + IoU Tracker
 │   ├── structures/       # 并查集、LRU、二叉堆
 │   ├── sorting/          # 五种排序
@@ -196,7 +197,7 @@ cv-toolbox/
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 377 个单元测试（含指标、卡尔曼性质、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
+├── tests/                # 384 个单元测试（含指标/MS-SSIM、卡尔曼性质、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -760,6 +761,28 @@ RANSAC；单次 ~40–60 ms 让 6 点采样 RANSAC 成本很高，实际更常�
 PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度/对比度/结构三项比较，
 与 Wang 2004 原论文口径一致。
 
+`ms_ssim` 是 SSIM 的多尺度版本（Wang 2003）：在 5 个 ``2×2`` 均值下采样的尺度上
+分别算对比度 ``c_j`` 与结构 ``s_j``，最粗尺度再算一次亮度 ``l_M``，按权重
+``β=γ=[0.0448, 0.2856, 0.3001, 0.2363, 0.1333]`` 逐点相乘后取平均：
+
+.. math::
+
+    \\mathrm{MS\\text{-}SSIM} = [l_M]^{\\alpha_M} \\prod_{j=1}^{M}
+    [c_j]^{\\beta_j} [s_j]^{\\gamma_j}
+
+其中 ``C₃=C₂/2``，各尺度图放大回原分辨率后相乘。图像太小时自动减少尺度数，
+保证每级至少有一个高斯窗。`evaluate_restoration(..., include_ms_ssim=True)` 可
+把它一起算进批量指标（默认关，因 5 级高斯统计比单尺度慢一个量级）。
+
+**实测差异**（`examples/demo_metrics.py`，480×640 合成图）：三种能量接近的失真
+下，PSNR 依次给高斯模糊 40.0 / 大块交换 26.3 / 细噪声 24.0 dB，单尺度 SSIM 给
+0.911 / 0.891 / 0.224，MS-SSIM 给 0.989 / 0.804 / 0.757。三者排序在该场景恰好
+一致，但**分值差异显著**：细噪声下单尺度 SSIM 只有 0.22、MS-SSIM 却有 0.76——
+缩小图片后细噪声被平均掉，粗尺度上两图几乎一样，更接近人眼在缩略图上的感受；
+大块交换则相反，粗尺度的结构项把它从 0.89 拉到 0.80。MS-SSIM 不是"更严"或
+"更松"，而是换了观察尺度。噪声 σ 从 0.01 扫到 0.24，SSIM 0.92→0.03、
+MS-SSIM 0.99→0.33，两者都单调下降。
+
 ## 设计取舍与已知局限
 
 主动写清楚边界，比包装成"完美方案"更靠谱：
@@ -782,7 +805,11 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
   大致正立的情形；翻面拍摄需要 OpenCV `findChessboardCorners` 那种基于角点黑白极性
   的自动消歧。
 - **标定是平面靶标**：只能约束到平面单应能覆盖的自由度，不能标定卷帘快门。
-- **SSIM 未做多尺度**：MS-SSIM 未实现。
+- **MS-SSIM 的权重来自自然图像主观实验**：Wang 2003 默认的 5 档权重
+  ``[0.0448, 0.2856, 0.3001, 0.2363, 0.1333]`` 是为自然图像标定的；遥感、
+  红外、医学等专用场景应重新标定权重，或退回单尺度 SSIM。多级下采样用 ``2×2``
+  均值而非 Wang 原文的二项式 5 抽 1 滤波器（效果接近，纯 NumPy 更可复现），
+  最小尺度不足高斯窗时会自动减少级数。
 - **卡尔曼是线性模型**：只建模匀速运动，目标急转弯/加速时会外推失准。非线性场景
   需换 EKF/UKF。`deepsort.py` 用的是 48 维手工 HSV 直方图（无空间信息，同色不同
   布局分不开）；`reid.py` 把它扩到 128 维空间直方图并做了 λ 加权混合代价，但
@@ -843,6 +870,7 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 - [x] 用外观特征扩展为 DeepSORT（手工 HSV 直方图 + 级联匹配），压 IDSW
 - [x] 128 维可插拔 ReID 描述子（默认纯 NumPy 空间直方图，CNN 可注入）+ 外观/位置 λ 加权混合代价（尚未内置 CNN 权重）
 - [x] 加入切向畸变 `p1,p2` 与 `k3`，支持广角镜头（Brown–Conrady 5 参数 + 牛顿法去畸变）
+- [x] MS-SSIM 多尺度结构相似性（5 级 l/c/s 分解 + Wang 2003 权重 + 自动降尺度）
 
 ## 参考
 

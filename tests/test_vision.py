@@ -27,6 +27,7 @@ from algobox.vision import (
     mean_average_precision,
     median_filter,
     mse,
+    ms_ssim,
     nms,
     opening,
     psnr,
@@ -261,6 +262,69 @@ class TestMetrics(unittest.TestCase):
         img = np.random.RandomState(4).rand(32, 32)
         blurred = gaussian_blur(img, size=7, sigma=3.0)
         self.assertLess(ssim(img, blurred), 0.9)
+
+
+class TestMSSSIM(unittest.TestCase):
+    """多尺度结构相似性：数值性质 + 相对单尺度的差异。"""
+
+    def test_identical_is_one(self) -> None:
+        img = np.random.default_rng(10).random((128, 128))
+        self.assertAlmostEqual(ms_ssim(img, img), 1.0, places=6)
+
+    def test_monotonic_with_noise(self) -> None:
+        """噪声越大得分越低（5 级尺度都要参与，不能只在某一级有效）。"""
+        rng = np.random.default_rng(11)
+        img = rng.random((128, 128))
+        scores = [
+            ms_ssim(img, np.clip(img + rng.normal(0, sd, img.shape), 0, 1))
+            for sd in (0.02, 0.08, 0.20)
+        ]
+        self.assertGreater(scores[0], scores[1])
+        self.assertGreater(scores[1], scores[2])
+        self.assertLess(scores[-1], 0.9)
+
+    def test_small_image_auto_reduces_scales(self) -> None:
+        """16×16 的小图放不下 5 级，应自动降尺度而不是抛错或全 0。"""
+        img = np.random.default_rng(12).random((16, 16))
+        self.assertAlmostEqual(ms_ssim(img, img), 1.0, places=6)
+        noisy = np.clip(img + np.random.default_rng(13).normal(0, 0.1, img.shape), 0, 1)
+        self.assertLess(ms_ssim(img, noisy), 1.0)
+
+    def test_multichannel_and_singleton_dim(self) -> None:
+        """多通道逐通道平均；(H,W,1) 与 (H,W) 结果必须一致。"""
+        rng = np.random.default_rng(14)
+        rgb = rng.random((64, 64, 3))
+        self.assertAlmostEqual(ms_ssim(rgb, rgb), 1.0, places=6)
+        gray = rng.random((64, 64))
+        self.assertAlmostEqual(ms_ssim(gray[..., None], gray[..., None]), 1.0, places=6)
+
+    def test_scales_one_reduces_to_single_scale(self) -> None:
+        """scales=1 退化为单尺度，恒等图仍为 1；与默认 5 级得分不同。"""
+        img = np.random.default_rng(15).random((128, 128))
+        blurred = np.asarray(
+            np.fromfunction(lambda i, j: (i + j) * 0.0, img.shape)
+        ) + 0.5  # 常数图：结构项全 0，得分明显低于 1
+        self.assertAlmostEqual(ms_ssim(img, img, scales=1), 1.0, places=6)
+        self.assertLess(ms_ssim(img, blurred, scales=1), 0.9)
+
+    def test_evaluate_restoration_optional(self) -> None:
+        """默认不含 ms_ssim（省算力），显式打开才加入。"""
+        from algobox.vision import evaluate_restoration
+
+        img = np.random.default_rng(16).random((64, 64))
+        self.assertNotIn("ms_ssim", evaluate_restoration(img, img))
+        self.assertIn("ms_ssim", evaluate_restoration(img, img, include_ms_ssim=True))
+
+    def test_invalid_inputs_raise(self) -> None:
+        img = np.random.default_rng(17).random((64, 64))
+        with self.assertRaises(ValueError):
+            ms_ssim(img, img[:32])
+        with self.assertRaises(ValueError):
+            ms_ssim(img, img, weights=(0.5, 0.5))  # 长度 < scales
+        with self.assertRaises(ValueError):
+            ms_ssim(img, img, scales=0)
+        with self.assertRaises(ValueError):
+            ms_ssim(img, img, win_size=10)         # 必须正奇数
 
 
 class TestTracking(unittest.TestCase):
