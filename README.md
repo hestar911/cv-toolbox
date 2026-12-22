@@ -53,6 +53,7 @@
 | 检测评测 | `vision.detection` | AP / mAP（COCO 风格 all-point 插值） |
 | 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）+ 128 维 ReID 可插拔特征与 λ 加权混合代价** |
 | 跟踪评测 | `projects/motion_detect` | MOTA / IDSW / Frag / MT / ML |
+| 非线性状态估计 | `vision.estimation` | **EKF**（解析 Jacobian + Joseph 协方差）、**UKF**（无迹变换 + 缩放 sigma 点）、CTRV 恒定转弯率模型（含 ω→0 极限）、笛卡尔/极坐标观测 |
 | 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM / **MS-SSIM**（5 级多尺度 l/c/s 分解，Wang 2003 权重；超分、去噪评测） |
 | 基础算法功底 | `algobox.*` | 并查集、堆、排序、二分、图算法、DP |
 
@@ -66,7 +67,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（384 个用例）
+# 跑测试（399 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 # CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
@@ -143,6 +144,7 @@ python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹
 python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
 python projects/motion_detect/demo_reid.py     # 128 维 ReID + λ 加权混合代价 + 可插拔 CNN 接口
 python examples/demo_metrics.py                # PSNR / SSIM / MS-SSIM 对高频噪声、低频块交换、模糊的排序差异
+python examples/demo_filtering.py              # 线性 KF / EKF / UKF 在急转弯目标上的精度对比 + 极坐标奇点
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 5 参数畸变去畸变
 python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
 python projects/minimal_solver/demo.py     # 5 点法 / P3P / EPnP / gP3P / 已知轴 P2P / 广义相对位姿 6 点 + 采样成本与全点平均对照
@@ -167,7 +169,8 @@ cv-toolbox/
 │   │   ├── matching.py     NCC 模板匹配（FFT/直接双路径）+ 多尺度
 │   │   ├── detection.py    IoU / NMS / AP / mAP
 │   │   ├── metrics.py      PSNR / SSIM / MS-SSIM（5 级多尺度）
-│   │   └── tracking.py     匈牙利匹配 + IoU Tracker
+│   │   ├── estimation.py  EKF / UKF 非线性状态估计（CTRV + 笛卡尔/极坐标观测）
+│   │   └── tracking.py    匈牙利匹配 + IoU Tracker
 │   ├── structures/       # 并查集、LRU、二叉堆
 │   ├── sorting/          # 五种排序
 │   ├── search/           # 二分及变体
@@ -197,7 +200,7 @@ cv-toolbox/
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 384 个单元测试（含指标/MS-SSIM、卡尔曼性质、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
+├── tests/                # 399 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF 非线性估计、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -783,6 +786,39 @@ PSNR 由 MSE 取对数；SSIM 用 11×11 高斯窗做局部统计，实现亮度
 "更松"，而是换了观察尺度。噪声 σ 从 0.01 扫到 0.24，SSIM 0.92→0.03、
 MS-SSIM 0.99→0.33，两者都单调下降。
 
+### 非线性状态估计 `vision.estimation`
+
+`KalmanBoxFilter` 的匀速模型是线性的（``xₖ₊₁ = F xₖ``、``zₖ = H xₖ``），目标急转弯
+或雷达观测时会失准。本模块提供两条路：
+
+* **EKF**：在估计点一阶线性化，用解析 Jacobian ``F = ∂f/∂x``、``H = ∂h/∂x``
+  代替非线性函数，协方差用 Joseph 形式 ``P = (I−KH)P(I−KH)ᵀ + KRKᵀ`` 保正定；
+* **UKF**：不做线性化，取 ``2n+1`` 个 sigma 点 ``χ₀=x, χᵢ=x±√((n+λ)P)ᵢ``
+  沿真实 ``f``/``h`` 传播，用权重 ``Wᵐ,Wᶜ`` 重构均值与协方差（Julier–Uhlmann）：
+  ``λ = α²(n+κ)−n``，``W₀ᶜ = λ/(n+λ) + (1−α²+β)``。
+
+模型层给了现成的 **CTRV**（constant turn rate and velocity）状态转移：
+
+.. math::
+
+    v_x' &= v_x\\cos(\\omega dt) - v_y\\sin(\\omega dt), \\quad
+    v_y' = v_x\\sin(\\omega dt) + v_y\\cos(\\omega dt) \\\\
+    p_x' &= p_x + \\frac{v_x\\sin(\\omega dt) + v_y(\\cos(\\omega dt)-1)}{\\omega}, \\quad
+    p_y' = p_y + \\frac{v_x(1-\\cos(\\omega dt)) + v_y\\sin(\\omega dt)}{\\omega}
+
+``|ω|<1e-6`` 时用 ``ω→0`` 极限（``p += v·dt``）避免 0/0。状态用
+``[px,py,vx,vy,ω]``（速度**矢量**）而非 ``[px,py,v,ψ,ω]``（速度大小 + 航向角），
+避开 UKF 对航向角做 sigma 点加权时的 ``±π`` 环绕问题。观测给了笛卡尔 ``[px,py]``
+与极坐标 ``[r,θ]=[√(px²+py²), atan2(py,px)]`` 两种。
+
+**实测**（`examples/demo_filtering.py`，121 帧圆周运动 v=10、ω=0.3、观测噪声 0.5 px）：
+线性 KF 位置 RMSE **1.03 px**，EKF **0.42 px**，UKF **0.41 px**；5 个种子上
+EKF/UKF 均值 0.389/0.388 px，差异 <0.003 px。**温和非线性下两者精度相当**——
+不要为了"用高级方法"盲目换 UKF。UKF 的实用优势在**观测方程有奇点**时：目标经过
+雷达原点 ``r→0``，EKF 的极坐标 Jacobian ``H=[[px/r,py/r,…],[−py/r²,px/r²,…]]``
+除以 0 失效（本实现明确抛 ``ValueError``），UKF 不依赖导数仍能稳定跟踪（末端误差
+2.5 px）。
+
 ## 设计取舍与已知局限
 
 主动写清楚边界，比包装成"完美方案"更靠谱：
@@ -810,8 +846,10 @@ MS-SSIM 0.99→0.33，两者都单调下降。
   红外、医学等专用场景应重新标定权重，或退回单尺度 SSIM。多级下采样用 ``2×2``
   均值而非 Wang 原文的二项式 5 抽 1 滤波器（效果接近，纯 NumPy 更可复现），
   最小尺度不足高斯窗时会自动减少级数。
-- **卡尔曼是线性模型**：只建模匀速运动，目标急转弯/加速时会外推失准。非线性场景
-  需换 EKF/UKF。`deepsort.py` 用的是 48 维手工 HSV 直方图（无空间信息，同色不同
+- **跟踪用的卡尔曼是线性模型**：`projects/motion_detect/kalman.py` 只建模匀速运动，
+  目标急转弯/加速时会外推失准；非线性场景可换 `vision.estimation` 的 EKF/UKF
+  （CTRV 只覆盖**恒定**转弯率，机动目标仍需 IMM 多模型或自适应滤波）。
+  `deepsort.py` 用的是 48 维手工 HSV 直方图（无空间信息，同色不同
   布局分不开）；`reid.py` 把它扩到 128 维空间直方图并做了 λ 加权混合代价，但
   **默认特征仍是手工的，不是 CNN ReID**——同款衣服不同人、严重形变、跨摄像头
   视角变化都会失效。CNN 只留在 `extractor` 接口层（可注入 ONNX/PyTorch 的 128 维
@@ -871,6 +909,7 @@ MS-SSIM 0.99→0.33，两者都单调下降。
 - [x] 128 维可插拔 ReID 描述子（默认纯 NumPy 空间直方图，CNN 可注入）+ 外观/位置 λ 加权混合代价（尚未内置 CNN 权重）
 - [x] 加入切向畸变 `p1,p2` 与 `k3`，支持广角镜头（Brown–Conrady 5 参数 + 牛顿法去畸变）
 - [x] MS-SSIM 多尺度结构相似性（5 级 l/c/s 分解 + Wang 2003 权重 + 自动降尺度）
+- [x] EKF/UKF 非线性状态估计（CTRV 运动 + 笛卡尔/极坐标观测，纯 NumPy）
 
 ## 参考
 
@@ -886,6 +925,8 @@ MS-SSIM 0.99→0.33，两者都单调下降。
 - Wojke, N. et al. (2017). *Simple Online and Realtime Tracking with a Deep Association Metric (DeepSORT).*
 - Sun, Y. et al. (2019). *Beyond Part Models: Person Retrieval with Refined Part Pooling (OSNet).* — 128 维 ReID 描述子的常用口径
 - Bodla, N. et al. (2017). *Soft-NMS — Improving Object Detection with One Line of Code.*
+- Julier, S. & Uhlmann, J. (1997). *A New Extension of the Kalman Filter to Nonlinear Systems.* — UKF 原始论文（sigma 点/无迹变换）
+- Wan, E. & Merwe, R. (2000). *The Unscented Kalman Filter for Nonlinear Estimation.* — 缩放 UT 与推荐参数
 - Nistér, D. (2004). *An Efficient Solution to the Five-Point Relative Pose Problem.* TPAMI 26(6).
 - Grunert, J. A. (1841). *Das Pothenotische Problem in erweiterter Gestalt.*
 - Haralick, R. M. et al. (1994). *Review and Analysis of Solutions of the Three Point Perspective Pose Estimation Problem.* IJCV 13(3).

@@ -12,7 +12,8 @@
                                              │
                      corners ──▶ 亚像素角点 ──▶ 标定 / 位姿
     检测框 ──detection──▶ NMS / mAP ──tracking──▶ 轨迹
-    恢复图 ──metrics──────▶ PSNR / SSIM
+                                    └─estimation─▶ EKF / UKF 非线性状态估计
+    恢复图 ──metrics──────▶ PSNR / SSIM / MS-SSIM
 
 各模块职责：
 
@@ -30,6 +31,7 @@
 * :mod:`~algobox.vision.detection`   —— IoU、NMS、Soft-NMS、AP/mAP
 * :mod:`~algobox.vision.metrics`     —— MSE/MAE/PSNR/SSIM/MS-SSIM
 * :mod:`~algobox.vision.tracking`    —— 匈牙利匹配、IoU 跟踪器
+* :mod:`~algobox.vision.estimation`  —— EKF/UKF 非线性状态估计（CTRV 运动 + 笛卡尔/极坐标观测）
 """
 
 from __future__ import annotations
@@ -52,6 +54,17 @@ from .detection import (
     xyxy_to_xywh,
 )
 from .edges import canny, laplacian_of_gaussian, sobel_gradients
+from .estimation import (
+    EKF,
+    UKF,
+    cartesian_h,
+    cartesian_jacobian,
+    ctrv_f,
+    ctrv_jacobian,
+    polar_h,
+    polar_jacobian,
+    ukf_weights,
+)
 from .filters import (
     bilateral_filter,
     box_filter,
@@ -229,4 +242,14 @@ __all__ = [
     # tracking
     "linear_assignment",
     "IoUTracker",
+    # estimation
+    "EKF",
+    "UKF",
+    "ctrv_f",
+    "ctrv_jacobian",
+    "cartesian_h",
+    "cartesian_jacobian",
+    "polar_h",
+    "polar_jacobian",
+    "ukf_weights",
 ]
