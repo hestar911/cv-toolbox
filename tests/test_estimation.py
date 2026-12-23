@@ -11,11 +11,17 @@ import unittest
 
 from algobox.vision.estimation import (
     EKF,
+    IMMFilter,
     UKF,
     cartesian_h,
     cartesian_jacobian,
+    ct_f,
+    ct_jacobian,
     ctrv_f,
     ctrv_jacobian,
+    cv_f,
+    cv_jacobian,
+    make_imm_models,
     polar_h,
     polar_jacobian,
     ukf_weights,
@@ -219,6 +225,166 @@ class TestNonlinearFilters(unittest.TestCase):
                 cartesian_jacobian, np.eye(5), np.eye(2), dt)
         with self.assertRaises(ValueError):
             UKF(x0, np.eye(4), ctrv_f, cartesian_h, np.eye(5), np.eye(2), dt)
+
+
+def _maneuver_track(seed=7, omega=0.6):
+    """生成"直走 → 左转 → 直走 → 右转 → 直走"的机动真值与带噪位置观测。
+
+    返回 ``(x0, xs, zs, dt, R, phases)``，其中 ``phases`` 是各阶段
+    ``(起始帧, 结束帧, 角速度)``，便于按阶段统计模型概率与误差。
+    """
+    dt = 0.1
+    phases = [(0, 20, 0.0), (20, 45, omega), (45, 65, 0.0),
+              (65, 90, -omega), (90, 120, 0.0)]
+    xs = [np.array([0.0, 0.0, 10.0, 0.0, 0.0])]
+    for k in range(120):
+        w = next(w for a, b, w in phases if a <= k < b)
+        xs.append(ct_f(xs[-1], dt, w))
+    xs = np.array(xs)
+    rng = np.random.default_rng(seed)
+    R = np.diag([0.25, 0.25])
+    zs = xs[:, :2] + rng.normal(0.0, 0.5, (len(xs), 2))
+    # 初始位置/速度带小偏差，验证滤波器能收敛
+    x0 = xs[0] + np.array([0.5, -0.5, 0.5, 0.0, 0.0])
+    return x0, xs, zs, dt, R, phases
+
+
+class TestIMM(unittest.TestCase):
+    """交互多模型（CV + CT+ + CT−）的解析一致性与机动切换验证。"""
+
+    def test_cv_ct_jacobian_matches_finite_difference(self) -> None:
+        # CT 的 ω 是模型参数而非状态，故 Jacobian 第 5 列应为 0
+        x = np.array([1.0, 2.0, 3.0, -1.5, 0.3])
+        for w in (0.0, 0.3, -0.7):
+            F_cv = cv_jacobian(x, 0.1)
+            np.testing.assert_allclose(F_cv, _central_diff(cv_f, x, 0.1), atol=1e-8)
+            F_ct = ct_jacobian(x, 0.1, w)
+            J_fd = _central_diff(lambda a, d: ct_f(a, d, w), x, 0.1)
+            np.testing.assert_allclose(F_ct, J_fd, atol=1e-8)
+            np.testing.assert_allclose(F_ct[:, 4], 0.0, atol=0.0)
+        # CV 把 ω 归零：ω→0 的极限
+        self.assertEqual(cv_f(x, 0.5)[4], 0.0)
+
+    def test_model_factory_probabilities(self) -> None:
+        x0, _, _, dt, R, _ = _maneuver_track()
+        models, mu, Pi = make_imm_models(x0, np.eye(5), R, dt, omega=0.6)
+        self.assertEqual(len(models), 3)
+        np.testing.assert_allclose(mu.sum(), 1.0)
+        np.testing.assert_allclose(Pi.sum(axis=1), 1.0)
+        np.testing.assert_allclose(Pi, Pi.T)  # 默认对称切换概率
+        # ω<=0 或 switch_prob 越界必须报错
+        with self.assertRaises(ValueError):
+            make_imm_models(x0, np.eye(5), R, dt, omega=0.0)
+        with self.assertRaises(ValueError):
+            make_imm_models(x0, np.eye(5), R, dt, switch_prob=0.6)
+
+    def test_imm_probabilities_normalized_and_covariance_pd(self) -> None:
+        x0, xs, zs, dt, R, _ = _maneuver_track()
+        models, mu, Pi = make_imm_models(x0, np.diag([1., 1., 1., 1., 0.05]), R, dt, omega=0.6)
+        imm = IMMFilter(models, mu, Pi)
+        for k in range(len(xs)):
+            if k:
+                imm.predict()
+            imm.update(zs[k])
+            p = imm.mode_probabilities
+            self.assertAlmostEqual(float(p.sum()), 1.0, places=12)
+            self.assertTrue(np.all(p >= -1e-12))
+            self.assertGreater(np.linalg.eigvalsh(imm.covariance).min(), 0.0)
+            self.assertTrue(np.all(np.isfinite(imm.state)))
+
+    def test_imm_switches_mode_on_maneuver(self) -> None:
+        # 左转段 CT+（索引 1）应占优，右转段 CT−（索引 2）应占优
+        x0, xs, zs, dt, R, _ = _maneuver_track()
+        models, mu, Pi = make_imm_models(x0, np.diag([1., 1., 1., 1., 0.05]), R, dt, omega=0.6)
+        imm = IMMFilter(models, mu, Pi)
+        mus = []
+        for k in range(len(xs)):
+            if k:
+                imm.predict()
+            imm.update(zs[k])
+            mus.append(imm.mode_probabilities)
+        mus = np.array(mus)
+        left_mu = mus[25:45].mean(axis=0)
+        right_mu = mus[70:90].mean(axis=0)
+        self.assertEqual(int(np.argmax(left_mu)), 1)
+        self.assertEqual(int(np.argmax(right_mu)), 2)
+        self.assertGreater(left_mu[1], 0.5)
+        self.assertGreater(right_mu[2], 0.5)
+
+    def test_imm_beats_single_model_on_maneuver(self) -> None:
+        # 机动切换场景：三模型 IMM 应显著优于单 CV 与自适应单 CTRV-EKF
+        x0, xs, zs, dt, R, _ = _maneuver_track()
+        P0 = np.diag([1., 1., 1., 1., 0.05])
+        Q_cv = np.diag([1e-6, 1e-6, 0.005, 0.005, 0.0])
+        Q_ctrv = np.diag([1e-6, 1e-6, 0.005, 0.005, 0.5])
+        cv = EKF(x0, P0, cv_f, cartesian_h, cv_jacobian, cartesian_jacobian, Q_cv, R, dt)
+        ctrv = EKF(x0, P0, ctrv_f, cartesian_h, ctrv_jacobian,
+                   cartesian_jacobian, Q_ctrv, R, dt)
+        models, mu, Pi = make_imm_models(x0, P0, R, dt, omega=0.6)
+        imm = IMMFilter(models, mu, Pi)
+        e_cv, e_ctrv, e_imm = [], [], []
+        for k in range(len(xs)):
+            if k:
+                cv.predict()
+                ctrv.predict()
+                imm.predict()
+            cv.update(zs[k])
+            ctrv.update(zs[k])
+            imm.update(zs[k])
+            e_cv.append(np.linalg.norm(cv.state[:2] - xs[k, :2]))
+            e_ctrv.append(np.linalg.norm(ctrv.state[:2] - xs[k, :2]))
+            e_imm.append(np.linalg.norm(imm.state[:2] - xs[k, :2]))
+        rmse = lambda e: np.sqrt(np.mean(np.square(e)))
+        self.assertLess(rmse(e_imm), 0.6)
+        self.assertLess(rmse(e_imm), rmse(e_ctrv) * 0.7)
+        self.assertLess(rmse(e_imm), rmse(e_cv) * 0.4)
+
+    def test_step_and_gating_distance(self) -> None:
+        x0, xs, zs, dt, R, _ = _maneuver_track()
+        P0 = np.diag([1., 1., 1., 1., 0.05])
+        m1, mu, Pi = make_imm_models(x0, P0, R, dt, omega=0.6)
+        m2, _, _ = make_imm_models(x0, P0, R, dt, omega=0.6)
+        i1, i2 = IMMFilter(m1, mu, Pi), IMMFilter(m2, mu, Pi)
+        i1.predict()
+        i1.update(zs[0])
+        i2.step(zs[0])
+        np.testing.assert_allclose(i1.state, i2.state, atol=1e-12)
+        np.testing.assert_allclose(i1.mode_probabilities, i2.mode_probabilities, atol=1e-12)
+        near = i1.gating_distance(zs[0])
+        far = i1.gating_distance(zs[0] + np.array([100.0, 100.0]))
+        self.assertLess(near, far)
+
+    def test_invalid_inputs_raise(self) -> None:
+        x0, _, _, dt, R, _ = _maneuver_track()
+        models, mu, Pi = make_imm_models(x0, np.eye(5), R, dt, omega=0.6)
+        with self.assertRaises(ValueError):
+            IMMFilter([], mu, Pi)
+        with self.assertRaises(ValueError):
+            IMMFilter(models, np.array([0.5, 0.5]), Pi)
+        with self.assertRaises(ValueError):
+            IMMFilter(models, mu, np.eye(3) * 0.9)
+        with self.assertRaises(ValueError):
+            IMMFilter(models, np.array([-0.2, 0.6, 0.6]), Pi)
+        # 不同状态维度的模型不能混合
+        bad = EKF(np.zeros(4), np.eye(4), cv_f, cartesian_h, cv_jacobian,
+                  cartesian_jacobian, np.eye(4), R, dt)
+        with self.assertRaises(ValueError):
+            IMMFilter([models[0], bad], mu, Pi)
+
+    def test_ekf_update_return_cov(self) -> None:
+        # return_cov=True 返回与 innovation 一致的 (y, S)，且不改变默认返回值
+        x0, _, _, dt, R, _ = _maneuver_track()
+        z = np.array([0.5, -0.2])
+        e1 = EKF(x0, np.eye(5), cv_f, cartesian_h, cv_jacobian,
+                 cartesian_jacobian, np.eye(5) * 0.01, R, dt)
+        e2 = EKF(x0, np.eye(5), cv_f, cartesian_h, cv_jacobian,
+                 cartesian_jacobian, np.eye(5) * 0.01, R, dt)
+        y_ref, S_ref = e1.innovation(z)
+        y, S = e2.update(z, return_cov=True)
+        np.testing.assert_allclose(y, y_ref, atol=1e-12)
+        np.testing.assert_allclose(S, S_ref, atol=1e-12)
+        e1.update(z)
+        np.testing.assert_allclose(e1.state, e2.state, atol=1e-12)
 
 
 if __name__ == "__main__":

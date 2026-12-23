@@ -12,7 +12,7 @@
                                              │
                      corners ──▶ 亚像素角点 ──▶ 标定 / 位姿
     检测框 ──detection──▶ NMS / mAP ──tracking──▶ 轨迹
-                                    └─estimation─▶ EKF / UKF 非线性状态估计
+                                    └─estimation─▶ EKF / UKF / IMM 非线性与机动状态估计
     恢复图 ──metrics──────▶ PSNR / SSIM / MS-SSIM
 
 各模块职责：
@@ -31,7 +31,8 @@
 * :mod:`~algobox.vision.detection`   —— IoU、NMS、Soft-NMS、AP/mAP
 * :mod:`~algobox.vision.metrics`     —— MSE/MAE/PSNR/SSIM/MS-SSIM
 * :mod:`~algobox.vision.tracking`    —— 匈牙利匹配、IoU 跟踪器
-* :mod:`~algobox.vision.estimation`  —— EKF/UKF 非线性状态估计（CTRV 运动 + 笛卡尔/极坐标观测）
+* :mod:`~algobox.vision.estimation`  —— EKF/UKF 非线性状态估计与 IMM 交互多模型
+  （CTRV/CV/CT 运动 + 笛卡尔/极坐标观测）
 """
 
 from __future__ import annotations
@@ -56,7 +57,13 @@ from .detection import (
 from .edges import canny, laplacian_of_gaussian, sobel_gradients
 from .estimation import (
     EKF,
+    IMMFilter,
     UKF,
+    ct_f,
+    ct_jacobian,
+    cv_f,
+    cv_jacobian,
+    make_imm_models,
     cartesian_h,
     cartesian_jacobian,
     ctrv_f,
@@ -245,6 +252,12 @@ __all__ = [
     # estimation
     "EKF",
     "UKF",
+    "IMMFilter",
+    "make_imm_models",
+    "cv_f",
+    "cv_jacobian",
+    "ct_f",
+    "ct_jacobian",
     "ctrv_f",
     "ctrv_jacobian",
     "cartesian_h",

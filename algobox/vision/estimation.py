@@ -24,8 +24,10 @@
 * :class:`EKF` / :class:`UKF`：**通用**滤波器骨架，接受任意 ``f(x,dt)``、
   ``h(x)``（EKF 另需 ``jac_f``/``jac_h``），过程噪声 ``Q`` 与观测噪声 ``R``
   为加性高斯（additive noise），这是工程里最常见的设定；
-* 一组现成的 **CTRV 模型函数**与**两种观测模型**（笛卡尔位置 / 极坐标距离方位），
-  可直接喂给上述滤波器，也可作为自定义模型的 Jacobian 写法参考。
+* 一组现成的 **CTRV / CV / CT 模型函数**与**两种观测模型**（笛卡尔位置 / 极坐标距离方位），
+  可直接喂给上述滤波器，也可作为自定义模型的 Jacobian 写法参考；
+* :class:`IMMFilter`：**交互多模型**滤波器，把匀速（CV）与左/右常转弯（CT±）并行滤波、
+  按似然切换模型概率，解决单一 CTRV 在"直走 ↔ 急转"机动切换时的滞后。
 
 状态约定：CTRV 用 ``[px, py, vx, vy, ω]``（速度**矢量**形式），而不是
 ``[px, py, v, ψ, ω]``（速度**大小** + 航向角）。后者在 UKF 里对航向角做 sigma
@@ -37,10 +39,15 @@
 * 极坐标观测且目标经过原点：``r→0`` 时 EKF 的 ``H`` 奇异会失效，UKF 无需 Jacobian
   仍能稳定跟踪；
 * 在温和非线性下 EKF 与 UKF 精度**相当**——UKF 的优势在强非线性/原点奇异处，
-  不在一般场景；不要为了"用 UKF"而盲目替换更便宜的 EKF。
+  不在一般场景；不要为了"用 UKF"而盲目替换更便宜的 EKF；
+* 机动切换轨迹（直走 → 左转 → 直走 → 右转 → 直走）：CV 的 RMSE ≈ 2.05，
+  自适应单 CTRV-EKF ≈ 0.86，CV + CT+ + CT− 三模型 IMM ≈ 0.36；
+  IMM 的模型概率在左转/右转段自动切到对应 CT 模型。
 
 参考：Julier & Uhlmann (1997) *A New Extension of the Kalman Filter to Nonlinear
-Systems*；Wan & Merwe (2000) *The Unscented Kalman Filter for Nonlinear Estimation*。
+Systems*；Wan & Merwe (2000) *The Unscented Kalman Filter for Nonlinear Estimation*；
+Blom, H. A. P. & Bar-Shalom, Y. (1988) *The Interacting Multiple Model Algorithm for
+Systems with Markovian Switching Coefficients*。
 """
 
 from __future__ import annotations
@@ -50,8 +57,14 @@ import numpy as np
 __all__ = [
     "EKF",
     "UKF",
+    "IMMFilter",
+    "make_imm_models",
     "ctrv_f",
     "ctrv_jacobian",
+    "cv_f",
+    "cv_jacobian",
+    "ct_f",
+    "ct_jacobian",
     "cartesian_h",
     "cartesian_jacobian",
     "polar_h",
@@ -326,7 +339,26 @@ class EKF:
         self.P = F @ self.P @ F.T + self.Q
         return self.x.copy()
 
-    def update(self, z: np.ndarray) -> np.ndarray:
+    def innovation(self, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """计算新息 ``y = z − h(x)`` 与新息协方差 ``S = H P Hᵀ + R``（不修改状态）。
+
+        IMM 需要每个模型的 ``(y, S)`` 来算高斯似然，这里抽成独立方法避免重复代码。
+
+        Args:
+            z: ``(m,)`` 观测向量。
+
+        Returns:
+            ``(y, S)``：``(m,)`` 新息与 ``(m, m)`` 新息协方差。
+        """
+        z = np.asarray(z, dtype=np.float64).ravel()
+        H = np.asarray(self.jac_h(self.x), dtype=np.float64)
+        y = z - np.asarray(self.h(self.x), dtype=np.float64).ravel()
+        S = H @ self.P @ H.T + self.R
+        return y, S
+
+    def update(
+        self, z: np.ndarray, return_cov: bool = False
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """用一帧观测 ``z`` 修正状态（EKF 增益 + Joseph 协方差）。
 
         计算链：新息 ``y = z − h(x)`` → 新息协方差 ``S = H P Hᵀ + R`` →
@@ -334,21 +366,22 @@ class EKF:
 
         Args:
             z: ``(m,)`` 观测向量。
+            return_cov: 为 ``True`` 时同时返回更新前算出的 ``S``（IMM 算模型似然用），
+                避免重复计算 ``H P Hᵀ + R``。
 
         Returns:
-            新息 ``(m,)``（可用于门控/异常检测）。
+            默认返回新息 ``(m,)``；``return_cov=True`` 时返回 ``(y, S)``。
         """
         z = np.asarray(z, dtype=np.float64).ravel()
         H = np.asarray(self.jac_h(self.x), dtype=np.float64)
-        y = z - np.asarray(self.h(self.x), dtype=np.float64).ravel()
-        S = H @ self.P @ H.T + self.R
+        y, S = self.innovation(z)
         # K = P Hᵀ S⁻¹  ← 用 solve 解 K S = P Hᵀ，避免显式求逆
         PHt = self.P @ H.T
         K = np.linalg.solve(S.T, PHt.T).T
         self.x = self.x + K @ y
         IKH = np.eye(self.n) - K @ H
         self.P = IKH @ self.P @ IKH.T + K @ self.R @ K.T
-        return y
+        return (y, S) if return_cov else y
 
     def gating_distance(self, z: np.ndarray) -> float:
         """观测 ``z`` 相对当前预测的马氏距离平方 ``yᵀ S⁻¹ y``（门控用）。"""
@@ -510,3 +543,316 @@ class UKF:
     def covariance(self) -> np.ndarray:
         """当前状态协方差 ``(n, n)``（副本）。"""
         return self.P.copy()
+
+
+# --------------------------------------------------------------------------- #
+# IMM 用的定常运动模型：CV（ω=0）与 CT（ω 为固定模型参数）
+# --------------------------------------------------------------------------- #
+# 与 CTRV 共享 5 维状态 [px, py, vx, vy, ω]，使各模型的状态与协方差可直接交互混合。
+# 区别：CTRV 把 ω 当作待估状态，而 CT 把 ω 当作模型参数（左转 +ω / 右转 −ω），
+# 因此 CT 的输出 ω 与输入状态无关，其 Jacobian 第 5 列恒为零。
+def cv_f(x: np.ndarray, dt: float = 1.0) -> np.ndarray:
+    """匀速直线（CV）状态转移：位置按 ``p += v·dt`` 推进，角速度置 0。
+
+    Args:
+        x: ``(5,)`` 状态 ``[px, py, vx, vy, ω]``。
+        dt: 步长。
+
+    Returns:
+        ``(5,)`` 推进后的状态（``ω=0``）。
+    """
+    px, py, vx, vy, _ = np.asarray(x, dtype=np.float64)
+    return np.array([px + vx * dt, py + vy * dt, vx, vy, 0.0], dtype=np.float64)
+
+
+def cv_jacobian(x: np.ndarray, dt: float = 1.0) -> np.ndarray:
+    """``cv_f`` 的 ``5×5`` 常数 Jacobian（与输入状态无关，第 5 列/行均为 0）。"""
+    F = np.eye(5, dtype=np.float64)
+    F[0, 2] = dt
+    F[1, 3] = dt
+    F[4, 4] = 0.0  # 输出 ω 恒为 0，与输入 ω 无关
+    return F
+
+
+def ct_f(x: np.ndarray, dt: float = 1.0, omega: float = 0.3) -> np.ndarray:
+    """常转弯率（CT）状态转移：角速度固定为模型参数 ``omega``，按圆弧解析积分。
+
+    与 :func:`ctrv_f` 的公式相同，只是 ``ω`` 不取状态值而取模型参数，
+    输出的第 5 维也固定为 ``omega``。
+
+    Args:
+        x: ``(5,)`` 状态 ``[px, py, vx, vy, ω]``。
+        dt: 步长。
+        omega: 该模型的固定角速度（左转正、右转负）。
+
+    Returns:
+        ``(5,)`` 推进后的状态。
+    """
+    px, py, vx, vy, _ = np.asarray(x, dtype=np.float64)
+    if abs(omega) < _CTRV_EPS:
+        return np.array([px + vx * dt, py + vy * dt, vx, vy, omega], dtype=np.float64)
+    c = np.cos(omega * dt)
+    s = np.sin(omega * dt)
+    return np.array(
+        [
+            px + (vx * s + vy * (c - 1.0)) / omega,
+            py + (vx * (1.0 - c) + vy * s) / omega,
+            vx * c - vy * s,
+            vx * s + vy * c,
+            omega,
+        ],
+        dtype=np.float64,
+    )
+
+
+def ct_jacobian(x: np.ndarray, dt: float = 1.0, omega: float = 0.3) -> np.ndarray:
+    """``ct_f`` 的 ``5×5`` Jacobian（EKF 用）。
+
+    ``ω`` 是模型参数而非状态，故 ``∂x'/∂ω_state = 0``（第 5 列全零），
+    且输出 ``ω' = omega`` 与状态无关（第 5 行也只有对角 0）。
+    位置/速度对 ``[px,py,vx,vy]`` 的 4×4 块与 :func:`ctrv_jacobian` 在 ``ω=omega`` 处一致。
+
+    Args:
+        x: ``(5,)`` 状态 ``[px, py, vx, vy, ω]``。
+        dt: 步长。
+        omega: 该模型的固定角速度。
+
+    Returns:
+        ``(5, 5)`` Jacobian 矩阵。
+    """
+    F = np.eye(5, dtype=np.float64)
+    F[4, 4] = 0.0
+    if abs(omega) < _CTRV_EPS:
+        F[0, 2] = dt
+        F[1, 3] = dt
+        return F
+    c = np.cos(omega * dt)
+    s = np.sin(omega * dt)
+    F[0, 2], F[0, 3] = s / omega, (c - 1.0) / omega
+    F[1, 2], F[1, 3] = (1.0 - c) / omega, s / omega
+    F[2, 2], F[2, 3] = c, -s
+    F[3, 2], F[3, 3] = s, c
+    return F
+
+
+def _imm_process_noise(dt: float, accel_var: float, omega_var: float = 0.0) -> np.ndarray:
+    """连续白加速度噪声离散化得到的 ``5×5`` 过程噪声 ``Q``。
+
+    匀速/常转弯模型的状态误差主要来自未建模加速度，其离散积分协方差为
+    ``Q[0:4,0:4] = q·[[dt⁴/4, dt³/2], [dt³/2, dt²]] ⊗ I₂``（按位置/速度分块）；
+    ``omega_var`` 只给 CT 模型留一点角速度容差（CV 模型通常取 0）。
+    """
+    q = np.zeros((5, 5), dtype=np.float64)
+    q[0, 0] = q[1, 1] = accel_var * dt**4 / 4.0
+    q[0, 2] = q[2, 0] = q[1, 3] = q[3, 1] = accel_var * dt**3 / 2.0
+    q[2, 2] = q[3, 3] = accel_var * dt**2
+    q[4, 4] = omega_var
+    return q
+
+
+def make_imm_models(
+    x0: np.ndarray,
+    P0: np.ndarray,
+    R: np.ndarray,
+    dt: float = 1.0,
+    omega: float = 0.6,
+    q_cv: float = 0.5,
+    q_ct: float = 0.5,
+    switch_prob: float = 0.05,
+    h=cartesian_h,
+    jac_h=cartesian_jacobian,
+) -> tuple[list[EKF], np.ndarray, np.ndarray]:
+    """构造经典 **CV + CT+ + CT−** 三模型 IMM 的组件。
+
+    Args:
+        x0: ``(5,)`` 初始状态 ``[px, py, vx, vy, ω]``。
+        P0: ``(5, 5)`` 初始协方差。
+        R: ``(m, m)`` 观测噪声协方差。
+        dt: 步长。
+        omega: 左右转弯模型的固定角速度幅值（``±omega``）。
+        q_cv: CV 模型的白加速度噪声强度。
+        q_ct: CT 模型的白加速度噪声强度。
+        switch_prob: 每步从任一模型切换到另一特定模型的概率 ``p``，
+            转移矩阵为 ``(1−2p)I + p(J−I)``（对角 ``1−2p``、非对角 ``p``）。
+        h: 观测函数，默认笛卡尔位置。
+        jac_h: 观测 Jacobian，默认 ``cartesian_jacobian``。
+
+    Returns:
+        ``(models, mu, transition)``，可直接喂给 :class:`IMMFilter`。
+    """
+    if omega <= 0:
+        raise ValueError("omega 必须 > 0")
+    if not 0.0 <= switch_prob <= 0.5:
+        raise ValueError("switch_prob 必须在 [0, 0.5] 内")
+    x0 = np.asarray(x0, dtype=np.float64).ravel()
+    P0 = np.asarray(P0, dtype=np.float64)
+    specs = [
+        (cv_f, cv_jacobian, _imm_process_noise(dt, q_cv, 0.0)),
+        (lambda x, d: ct_f(x, d, omega), lambda x, d: ct_jacobian(x, d, omega),
+         _imm_process_noise(dt, q_ct, 1e-4)),
+        (lambda x, d: ct_f(x, d, -omega), lambda x, d: ct_jacobian(x, d, -omega),
+         _imm_process_noise(dt, q_ct, 1e-4)),
+    ]
+    models = [
+        EKF(x0.copy(), P0.copy(), f, h, jf, jac_h, Q, R, dt)
+        for f, jf, Q in specs
+    ]
+    mu = np.array([0.8, 0.1, 0.1], dtype=np.float64)
+    transition = np.full((3, 3), switch_prob, dtype=np.float64)
+    np.fill_diagonal(transition, 1.0 - 2.0 * switch_prob)
+    return models, mu, transition
+
+
+# --------------------------------------------------------------------------- #
+# IMM 交互多模型滤波器（Blom & Bar-Shalom, 1988）
+# --------------------------------------------------------------------------- #
+class IMMFilter:
+    """交互多模型滤波器：多个 EKF 并行 + 马尔可夫切换 + 似然加权混合。
+
+    单一运动模型无法同时描述"直走"与"急转"：CV 遇到转弯会滞后，CTRV 虽有
+    ``ω`` 状态但在模式切换瞬间需要时间收敛。IMM 让 ``r`` 个模型（如 CV/CT+/CT−）
+    共享同一状态空间，每步做四件事：
+
+    1. **交互（mixing）**：按混合概率 ``μ_{i|j} = μ_i Π_{ij} / c_j`` 把
+       所有模型的估计 ``(x_i, P_i)`` 融合成模型 ``j`` 的滤波初值
+       ``(x_{0j}, P_{0j})``，协方差里加上模型间均值差的外积（扩宽以覆盖切换）；
+    2. **并行滤波**：各模型独立执行 :meth:`EKF.predict`（此时模型概率先验变 ``c``）；
+    3. **观测更新与概率修正**：各模型对同一观测算高斯似然
+       ``Λ_j = N(y_j; 0, S_j)``，按 ``μ_j ∝ c_j Λ_j`` 贝叶斯更新模型概率；
+    4. **输出混合**：``x = Σ μ_j x_j``，``P = Σ μ_j [P_j + (x_j−x)(x_j−x)ᵀ]``。
+
+    每个模型都是 :class:`EKF` 实例，因此观测模型、过程/观测噪声都可逐模型定制。
+
+    用法：
+
+    .. code-block:: python
+
+        from algobox.vision.estimation import IMMFilter, make_imm_models
+        models, mu, Pi = make_imm_models(x0, P0, R=np.eye(2) * 0.25, dt=0.1, omega=0.6)
+        imm = IMMFilter(models, mu, Pi)
+        imm.predict()
+        imm.update(np.array([51.2, 20.3]))
+        print(imm.state, imm.mode_probabilities)
+
+    Attributes:
+        models: ``r`` 个 :class:`EKF` 模型（滤波后状态存在各自内部）。
+        mode_probabilities: 当前 ``(r,)`` 模型概率。
+    """
+
+    def __init__(
+        self,
+        models: list[EKF],
+        mu: np.ndarray,
+        transition: np.ndarray,
+    ) -> None:
+        if len(models) == 0:
+            raise ValueError("models 不能为空")
+        self.models = list(models)
+        self.r = len(self.models)
+        self.n = self.models[0].x.size
+        if any(m.x.size != self.n or m.P.shape != (self.n, self.n) for m in self.models):
+            raise ValueError("所有模型的状态维度与协方差形状必须一致")
+
+        mu = np.asarray(mu, dtype=np.float64).ravel()
+        Pi = np.asarray(transition, dtype=np.float64)
+        if mu.shape != (self.r,):
+            raise ValueError(f"mu 形状应为 {(self.r,)}，实际 {mu.shape}")
+        if Pi.shape != (self.r, self.r):
+            raise ValueError(f"transition 形状应为 {(self.r, self.r)}，实际 {Pi.shape}")
+        if np.any(mu < 0) or mu.sum() <= 0:
+            raise ValueError("mu 必须非负且总和 > 0")
+        if np.any(Pi < 0) or not np.allclose(Pi.sum(axis=1), 1.0, atol=1e-9):
+            raise ValueError("transition 必须非负且每行和为 1")
+        self.mu = mu / mu.sum()
+        self.Pi = Pi.copy()
+        self._x = self._mix_states()
+        self._P = self._mix_covs()
+
+    def _mix_states(self) -> np.ndarray:
+        """按当前模型概率 ``μ`` 融合各模型状态：``x = Σ μ_j x_j``。"""
+        return sum(self.mu[j] * self.models[j].x for j in range(self.r))
+
+    def _mix_covs(self, weights: np.ndarray | None = None, mean: np.ndarray | None = None) -> np.ndarray:
+        """按给定权重融合协方差，含模型间均值差项 ``(x_j−x)(x_j−x)ᵀ``。"""
+        w = self.mu if weights is None else weights
+        x = self._mix_states() if mean is None else mean
+        P = np.zeros((self.n, self.n), dtype=np.float64)
+        for j, mdl in enumerate(self.models):
+            d = (mdl.x - x).reshape(-1, 1)
+            P += w[j] * (mdl.P + d @ d.T)
+        return 0.5 * (P + P.T)
+
+    def predict(self) -> np.ndarray:
+        """一步交互 + 各模型外推 + 模型概率先验预测。
+
+        混合概率 ``W[i,j] = μ_i Π_{ij} / c_j``，其中 ``c_j = Σ_i μ_i Π_{ij}``
+        既是模型 ``j`` 的混合权重，也是下一步预测的模型概率先验 ``μ_pred_j``。
+        """
+        c = self.Pi.T @ self.mu
+        if np.any(c <= 1e-300):
+            raise ValueError("转移矩阵与当前模型概率导致某些模型不可达（混合概率为 0）")
+        W = (self.mu[:, None] * self.Pi) / c[None, :]  # W[i,j] = μ_{i|j}
+        stacked_x = np.array([m.x for m in self.models])
+        for j, mdl in enumerate(self.models):
+            x0 = W[:, j] @ stacked_x
+            P0 = self._mix_covs(weights=W[:, j], mean=x0)
+            mdl.x, mdl.P = x0, P0
+            mdl.predict()
+        self.mu = c / c.sum()
+        self._x = self._mix_states()
+        self._P = self._mix_covs()
+        return self._x.copy()
+
+    def update(self, z: np.ndarray) -> np.ndarray:
+        """用一帧观测修正各模型，按高斯似然更新模型概率并输出混合估计。
+
+        似然在 log 域计算（``log μ_j − ½[m·ln(2π) + ln det S_j + y_jᵀS_j⁻¹y_j]``），
+        再用 log-sum-exp 归一化，避免弱似然连乘导致数值下溢。
+
+        Args:
+            z: ``(m,)`` 观测向量。
+
+        Returns:
+            混合后的 ``(n,)`` 状态估计。
+        """
+        z = np.asarray(z, dtype=np.float64).ravel()
+        m = z.size
+        loglik = np.empty(self.r, dtype=np.float64)
+        for j, mdl in enumerate(self.models):
+            y, S = mdl.update(z, return_cov=True)
+            sign, logdet = np.linalg.slogdet(S)
+            if sign <= 0:
+                raise ValueError(f"模型 {j} 的新息协方差非正定")
+            quad = float(y @ np.linalg.solve(S, y))
+            loglik[j] = -0.5 * (m * np.log(2.0 * np.pi) + logdet + quad)
+        logw = np.log(np.maximum(self.mu, 1e-300)) + loglik
+        logw -= logw.max()
+        w = np.exp(logw)
+        self.mu = w / w.sum()
+        self._x = self._mix_states()
+        self._P = self._mix_covs()
+        return self._x.copy()
+
+    def step(self, z: np.ndarray) -> np.ndarray:
+        """先预测再更新一帧（等价于 ``predict(); update(z)``）。"""
+        self.predict()
+        return self.update(z)
+
+    def gating_distance(self, z: np.ndarray) -> float:
+        """任一模型能解释该观测即可通过门控：返回各模型马氏距离平方的最小值。"""
+        return min(float(m.gating_distance(z)) for m in self.models)
+
+    @property
+    def state(self) -> np.ndarray:
+        """混合状态估计 ``(n,)``（副本）。"""
+        return self._x.copy()
+
+    @property
+    def covariance(self) -> np.ndarray:
+        """混合状态协方差 ``(n, n)``（副本）。"""
+        return self._P.copy()
+
+    @property
+    def mode_probabilities(self) -> np.ndarray:
+        """当前模型概率 ``(r,)``（副本，顺序与 ``models`` 一致）。"""
+        return self.mu.copy()

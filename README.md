@@ -53,7 +53,7 @@
 | 检测评测 | `vision.detection` | AP / mAP（COCO 风格 all-point 插值） |
 | 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）+ 128 维 ReID 可插拔特征与 λ 加权混合代价** |
 | 跟踪评测 | `projects/motion_detect` | MOTA / IDSW / Frag / MT / ML |
-| 非线性状态估计 | `vision.estimation` | **EKF**（解析 Jacobian + Joseph 协方差）、**UKF**（无迹变换 + 缩放 sigma 点）、CTRV 恒定转弯率模型（含 ω→0 极限）、笛卡尔/极坐标观测 |
+| 非线性状态估计 | `vision.estimation` | **EKF**（解析 Jacobian + Joseph 协方差）、**UKF**（无迹变换 + 缩放 sigma 点）、**IMM 交互多模型**（CV + CT± 并行滤波 + 马尔可夫切换 + 似然加权混合）、CTRV/CV/CT 运动模型（含 ω→0 极限）、笛卡尔/极坐标观测 |
 | 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM / **MS-SSIM**（5 级多尺度 l/c/s 分解，Wang 2003 权重；超分、去噪评测） |
 | 基础算法功底 | `algobox.*` | 并查集、堆、排序、二分、图算法、DP |
 
@@ -67,7 +67,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（399 个用例）
+# 跑测试（407 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 # CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
@@ -144,7 +144,7 @@ python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹
 python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
 python projects/motion_detect/demo_reid.py     # 128 维 ReID + λ 加权混合代价 + 可插拔 CNN 接口
 python examples/demo_metrics.py                # PSNR / SSIM / MS-SSIM 对高频噪声、低频块交换、模糊的排序差异
-python examples/demo_filtering.py              # 线性 KF / EKF / UKF 在急转弯目标上的精度对比 + 极坐标奇点
+python examples/demo_filtering.py              # 线性 KF / EKF / UKF / IMM 对比 + 极坐标奇点 + 机动切换
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 5 参数畸变去畸变
 python projects/pose_estimate/demo.py      # 对极几何 + PnP + 双目测距 + 手眼标定
 python projects/minimal_solver/demo.py     # 5 点法 / P3P / EPnP / gP3P / 已知轴 P2P / 广义相对位姿 6 点 + 采样成本与全点平均对照
@@ -169,7 +169,7 @@ cv-toolbox/
 │   │   ├── matching.py     NCC 模板匹配（FFT/直接双路径）+ 多尺度
 │   │   ├── detection.py    IoU / NMS / AP / mAP
 │   │   ├── metrics.py      PSNR / SSIM / MS-SSIM（5 级多尺度）
-│   │   ├── estimation.py  EKF / UKF 非线性状态估计（CTRV + 笛卡尔/极坐标观测）
+│   │   ├── estimation.py  EKF / UKF / IMM 非线性与机动状态估计（CTRV/CV/CT + 笛卡尔/极坐标观测）
 │   │   └── tracking.py    匈牙利匹配 + IoU Tracker
 │   ├── structures/       # 并查集、LRU、二叉堆
 │   ├── sorting/          # 五种排序
@@ -200,7 +200,7 @@ cv-toolbox/
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 399 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF 非线性估计、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
+├── tests/                # 407 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF/IMM 状态估计、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -819,6 +819,25 @@ EKF/UKF 均值 0.389/0.388 px，差异 <0.003 px。**温和非线性下两者精
 除以 0 失效（本实现明确抛 ``ValueError``），UKF 不依赖导数仍能稳定跟踪（末端误差
 2.5 px）。
 
+**IMM 交互多模型**（Blom & Bar-Shalom 1988）解决的是另一个维度的问题：CTRV 虽把
+``ω`` 当状态自适应估计，但在"直走 ↔ 急转"模式切换瞬间需要时间收敛。IMM 让 ``r``
+个共享 5 维状态 ``[px,py,vx,vy,ω]`` 的 EKF（默认 **CV + CT+ω + CT−ω**）并行运行，
+每步四件事：
+
+1. 交互混合：``c_j = Σ_i μ_i Π_{ij}``，``μ_{i|j} = μ_i Π_{ij}/c_j``，
+   ``x_{0j} = Σ_i μ_{i|j} x_i``，
+   ``P_{0j} = Σ_i μ_{i|j}[P_i + (x_i−x_{0j})(x_i−x_{0j})ᵀ]``（均值差外积覆盖模式切换）；
+2. 各模型独立 ``EKF.predict``，模型概率先验变为 ``c``；
+3. 用各模型新息 ``y_j`` 与协方差 ``S_j`` 在 log 域算高斯似然
+   ``μ_j ∝ c_j·N(y_j; 0, S_j)``（log-sum-exp 防下溢）；
+4. 输出混合 ``x = Σ_j μ_j x_j``、``P = Σ_j μ_j[P_j + (x_j−x)(x_j−x)ᵀ]``。
+
+**实测**（`examples/demo_filtering.py` 第四节，直走 → 左转 → 直走 → 右转 → 直走，
+``±ω=0.6``、噪声 0.5 px）：CV 的位置 RMSE **2.051 px**，自适应单 CTRV-EKF
+**0.858 px**，三模型 IMM **0.363 px**；左转段 CT+ 平均概率 **0.59**、
+右转段 CT− **0.55**，模型概率直接给出机动模式的可解释读数。代价是每步 ``r``
+倍滤波开销，且需预先给定典型转弯率 ``±ω`` 与切换概率。
+
 ## 设计取舍与已知局限
 
 主动写清楚边界，比包装成"完美方案"更靠谱：
@@ -847,8 +866,9 @@ EKF/UKF 均值 0.389/0.388 px，差异 <0.003 px。**温和非线性下两者精
   均值而非 Wang 原文的二项式 5 抽 1 滤波器（效果接近，纯 NumPy 更可复现），
   最小尺度不足高斯窗时会自动减少级数。
 - **跟踪用的卡尔曼是线性模型**：`projects/motion_detect/kalman.py` 只建模匀速运动，
-  目标急转弯/加速时会外推失准；非线性场景可换 `vision.estimation` 的 EKF/UKF
-  （CTRV 只覆盖**恒定**转弯率，机动目标仍需 IMM 多模型或自适应滤波）。
+  目标急转弯/加速时会外推失准；非线性场景可换 `vision.estimation` 的 EKF/UKF，
+  机动目标在直走/转弯间切换时用 `IMMFilter` 的 CV + CT± 多模型。但 IMM 的
+  ``±ω`` 与转移概率仍需按场景标定，且未与 SORT/DeepSORT 的数据关联层集成。
   `deepsort.py` 用的是 48 维手工 HSV 直方图（无空间信息，同色不同
   布局分不开）；`reid.py` 把它扩到 128 维空间直方图并做了 λ 加权混合代价，但
   **默认特征仍是手工的，不是 CNN ReID**——同款衣服不同人、严重形变、跨摄像头
@@ -910,6 +930,7 @@ EKF/UKF 均值 0.389/0.388 px，差异 <0.003 px。**温和非线性下两者精
 - [x] 加入切向畸变 `p1,p2` 与 `k3`，支持广角镜头（Brown–Conrady 5 参数 + 牛顿法去畸变）
 - [x] MS-SSIM 多尺度结构相似性（5 级 l/c/s 分解 + Wang 2003 权重 + 自动降尺度）
 - [x] EKF/UKF 非线性状态估计（CTRV 运动 + 笛卡尔/极坐标观测，纯 NumPy）
+- [x] IMM 交互多模型滤波（CV + CT± 并行滤波 + 马尔可夫切换 + 似然加权混合）
 
 ## 参考
 
@@ -927,6 +948,7 @@ EKF/UKF 均值 0.389/0.388 px，差异 <0.003 px。**温和非线性下两者精
 - Bodla, N. et al. (2017). *Soft-NMS — Improving Object Detection with One Line of Code.*
 - Julier, S. & Uhlmann, J. (1997). *A New Extension of the Kalman Filter to Nonlinear Systems.* — UKF 原始论文（sigma 点/无迹变换）
 - Wan, E. & Merwe, R. (2000). *The Unscented Kalman Filter for Nonlinear Estimation.* — 缩放 UT 与推荐参数
+- Blom, H. A. P. & Bar-Shalom, Y. (1988). *The Interacting Multiple Model Algorithm for Systems with Markovian Switching Coefficients.* IEEE Trans. Automatic Control 33(8). — IMM 原始论文
 - Nistér, D. (2004). *An Efficient Solution to the Five-Point Relative Pose Problem.* TPAMI 26(6).
 - Grunert, J. A. (1841). *Das Pothenotische Problem in erweiterter Gestalt.*
 - Haralick, R. M. et al. (1994). *Review and Analysis of Solutions of the Three Point Perspective Pose Estimation Problem.* IJCV 13(3).

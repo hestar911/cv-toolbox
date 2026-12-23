@@ -1,11 +1,12 @@
-"""cv-toolbox 使用示例：非线性状态估计（EKF / UKF vs 线性卡尔曼）。
+"""cv-toolbox 使用示例：非线性状态估计（EKF / UKF / IMM vs 线性卡尔曼）。
 
 ``projects/motion_detect/kalman.py`` 的线性卡尔曼只建模匀速运动，目标急转弯时
-外推会越来越偏。本演示用一条**精确 CTRV 圆周轨迹**做真值，回答三个问题：
+外推会越来越偏。本演示用**精确解析轨迹**做真值，回答四个问题：
 
 1. 目标急转弯时，线性卡尔曼 / EKF / UKF 谁更准？
 2. EKF 与 UKF 在温和非线性下到底差多少？（实测：相当，别盲目换 UKF）
 3. 雷达极坐标观测在 ``r→0``（目标经过传感器）时，EKF 的 Jacobian 奇异会怎样？UKF 呢？
+4. 目标在"直走 ↔ 左转 ↔ 右转"间切换时，单一 CTRV 为什么滞后？IMM 多模型能带来多少增益？
 
 直接运行：``python examples/demo_filtering.py``（纯 NumPy，无额外依赖）。
 """
@@ -27,11 +28,16 @@ import numpy as np
 
 from algobox.vision import (
     EKF,
+    IMMFilter,
     UKF,
     cartesian_h,
     cartesian_jacobian,
+    ct_f,
     ctrv_f,
     ctrv_jacobian,
+    cv_f,
+    cv_jacobian,
+    make_imm_models,
     polar_h,
 )
 
@@ -210,13 +216,82 @@ def section_polar_singularity():
     print("    不需要导数，这正是它相对 EKF 最实用的优势。")
 
 
+def section_imm_maneuver() -> None:
+    """第四节：机动切换下 CV / 单 CTRV-EKF / 三模型 IMM 的精度与模型概率。"""
+    print("\n" + "=" * 78)
+    print("【四】直走 ↔ 左转 ↔ 右转：单模型滞后 vs IMM 交互多模型")
+    print("=" * 78)
+
+    dt = 0.1
+    omega = 0.6
+    phases = [(0, 20, 0.0), (20, 45, omega), (45, 65, 0.0),
+              (65, 90, -omega), (90, 120, 0.0)]
+    # 真值由 ct_f 精确积分；ω 在阶段边界瞬时切换，模拟机动目标
+    xs = [np.array([0.0, 0.0, 10.0, 0.0, 0.0])]
+    for k in range(120):
+        w = next(w for a, b, w in phases if a <= k < b)
+        xs.append(ct_f(xs[-1], dt, w))
+    xs = np.array(xs)
+    rng = np.random.default_rng(7)
+    R = np.diag([0.25, 0.25])
+    zs = xs[:, :2] + rng.normal(0.0, 0.5, (len(xs), 2))
+    x0 = xs[0] + np.array([0.5, -0.5, 0.5, 0.0, 0.0])
+    P0 = np.diag([1.0, 1.0, 1.0, 1.0, 0.05])
+
+    # 白加速度噪声离散化 Q：位置/速度块随 dt 的 4/3/2 次幂缩放
+    def q(acc, omega_var=0.0):
+        Q = np.zeros((5, 5))
+        Q[0, 0] = Q[1, 1] = acc * dt**4 / 4.0
+        Q[0, 2] = Q[2, 0] = Q[1, 3] = Q[3, 1] = acc * dt**3 / 2.0
+        Q[2, 2] = Q[3, 3] = acc * dt**2
+        Q[4, 4] = omega_var
+        return Q
+
+    cv = EKF(x0, P0, cv_f, cartesian_h, cv_jacobian, cartesian_jacobian, q(0.5), R, dt)
+    ctrv = EKF(x0, P0, ctrv_f, cartesian_h, ctrv_jacobian,
+               cartesian_jacobian, q(0.5, 0.5), R, dt)
+    models, mu, Pi = make_imm_models(x0, P0, R, dt, omega=omega)
+    imm = IMMFilter(models, mu, Pi)
+    print(f"  IMM 模型：[CV, CT+{omega:.1f}, CT−{omega:.1f}]，"
+          f"切换概率 p=0.05，观测噪声 σ=0.5 px")
+
+    e_cv, e_ctrv, e_imm, mus = [], [], [], []
+    for k in range(len(xs)):
+        if k:
+            cv.predict()
+            ctrv.predict()
+            imm.predict()
+        cv.update(zs[k])
+        ctrv.update(zs[k])
+        imm.update(zs[k])
+        e_cv.append(np.linalg.norm(cv.state[:2] - xs[k, :2]))
+        e_ctrv.append(np.linalg.norm(ctrv.state[:2] - xs[k, :2]))
+        e_imm.append(np.linalg.norm(imm.state[:2] - xs[k, :2]))
+        mus.append(imm.mode_probabilities)
+    mus = np.array(mus)
+    rmse = lambda e: np.sqrt(np.mean(np.square(e)))
+    print(f"  全程 RMSE：CV {rmse(e_cv):.3f} px  |  "
+          f"单 CTRV-EKF {rmse(e_ctrv):.3f} px  |  IMM {rmse(e_imm):.3f} px")
+    print("  分阶段 RMSE / IMM 平均模型概率 [CV, CT+, CT−]：")
+    for name, a, b in [("直走①", 0, 20), ("左转", 20, 45), ("直走②", 45, 65),
+                       ("右转", 65, 90), ("直走③", 90, 120)]:
+        p = mus[a:b].mean(axis=0)
+        print(f"    {name:<5} CV {rmse(e_cv[a:b]):5.2f}  CTRV {rmse(e_ctrv[a:b]):5.2f}  "
+              f"IMM {rmse(e_imm[a:b]):5.2f}   μ=[{p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f}]")
+    print("  → 单 CTRV 虽能自适应 ω，但模式切换后 ω 收敛滞后；IMM 按似然在三个定常"
+          "模型间切换，左转段 CT+ 占优、右转段 CT− 占优，全程误差最小。")
+    print("    代价：每步要跑 r 个滤波器并算交互混合；且需预先给定典型转弯率 ±ω。")
+
+
 def main() -> None:
-    print("项目：非线性状态估计（EKF / UKF，纯 NumPy）")
+    print("项目：非线性状态估计（EKF / UKF / IMM，纯 NumPy）")
     section_linear_vs_nonlinear()
     section_ekf_vs_ukf()
     section_polar_singularity()
+    section_imm_maneuver()
     print("\n" + "=" * 78)
-    print("结论：先问模型是否真的非线性、观测是否有奇点，再决定用 EKF 还是 UKF。")
+    print("结论：先看模型是否非线性、观测是否有奇点、运动是否频繁切换模式，"
+          "再依次选 EKF / UKF / IMM。")
     print("=" * 78)
 
 
