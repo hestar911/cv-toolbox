@@ -5,6 +5,7 @@ from __future__ import annotations
 from .appearance import AppearanceGallery, bhattacharyya, color_histogram, describe_boxes
 from .appearance_scene import make_slowdown_clip
 from .deepsort import DeepSortTracker, DeepSortTrack
+from .imm_box import IMMBoxFilter, make_box_filter
 from .kalman import KalmanBoxFilter
 from .pipeline import (
     background_subtract,
@@ -40,6 +41,8 @@ __all__ = [
     "make_background",
     # 卡尔曼 + SORT
     "KalmanBoxFilter",
+    "IMMBoxFilter",
+    "make_box_filter",
     "SORTTracker",
     "SortTrack",
     # 外观特征 + DeepSORT 级联

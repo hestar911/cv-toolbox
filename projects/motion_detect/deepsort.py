@@ -49,8 +49,10 @@ class DeepSortTrack(SortTrack):
         descriptor: np.ndarray | None = None,
         gallery_size: int = 8,
         dt: float = 1.0,
+        motion_model: str = "kf",
+        **filter_kwargs,
     ) -> None:
-        super().__init__(track_id, box, dt=dt)
+        super().__init__(track_id, box, dt=dt, motion_model=motion_model, **filter_kwargs)
         self.gallery = AppearanceGallery(size=gallery_size)
         if descriptor is not None:
             self.gallery.update(descriptor)
@@ -87,6 +89,9 @@ class DeepSortTracker(SORTTracker):
         use_gating: bool = True,
         appearance_threshold: float = 0.25,
         gallery_size: int = 8,
+        motion_model: str = "kf",
+        imm_omega: float = 0.6,
+        imm_switch_prob: float = 0.05,
     ) -> None:
         """
         Args:
@@ -103,6 +108,9 @@ class DeepSortTracker(SORTTracker):
                 本项目实测：同一目标在噪声/阴影下距离 ≈ 0.0~0.05，
                 不同颜色之间 ≈ 1.0，0.25 留了很宽的余量。
             gallery_size: 每条轨迹保留最近多少帧描述子。
+            motion_model: 预测步运动模型 ``"kf"`` / ``"imm"``，见 :class:`SORTTracker`。
+            imm_omega: IMM 的 CT± 角速度幅值（仅 ``motion_model="imm"`` 生效）。
+            imm_switch_prob: IMM 的模型切换概率（仅 ``motion_model="imm"`` 生效）。
         """
         super().__init__(
             iou_threshold=iou_threshold,
@@ -111,6 +119,9 @@ class DeepSortTracker(SORTTracker):
             gate_chi2=gate_chi2,
             dt=dt,
             use_gating=use_gating,
+            motion_model=motion_model,
+            imm_omega=imm_omega,
+            imm_switch_prob=imm_switch_prob,
         )
         self.appearance_threshold = appearance_threshold
         self.gallery_size = gallery_size
@@ -201,6 +212,7 @@ class DeepSortTracker(SORTTracker):
                 DeepSortTrack(
                     self._next_id, dets[d_idx], descriptor=desc,
                     gallery_size=self.gallery_size, dt=self.dt,
+                    motion_model=self.motion_model, **self._filter_kwargs,
                 )
             )
             self._next_id += 1

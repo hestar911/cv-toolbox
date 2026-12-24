@@ -31,7 +31,7 @@ import numpy as np
 
 from algobox.vision.detection import iou_matrix
 from algobox.vision.tracking import linear_assignment
-from projects.motion_detect.kalman import KalmanBoxFilter
+from projects.motion_detect.imm_box import make_box_filter
 
 
 class SortTrack:
@@ -44,11 +44,29 @@ class SortTrack:
         time_since_update: 距上次被检测更新的帧数，为 0 表示本帧刚更新过。
     """
 
-    __slots__ = ("id", "kf", "hits", "age", "time_since_update")
+    __slots__ = ("id", "kf", "hits", "age", "time_since_update", "motion_model")
 
-    def __init__(self, track_id: int, box: np.ndarray, dt: float = 1.0) -> None:
+    def __init__(
+        self,
+        track_id: int,
+        box: np.ndarray,
+        dt: float = 1.0,
+        motion_model: str = "kf",
+        **filter_kwargs,
+    ) -> None:
+        """
+        Args:
+            track_id: 轨迹编号。
+            box: ``(4,)`` 初始检测框 xyxy。
+            dt: 帧间步长。
+            motion_model: ``"kf"``（CV 常量速度）或 ``"imm"``（CV + CT± 多模型）。
+            **filter_kwargs: 透传给 :class:`~projects.motion_detect.imm_box.IMMBoxFilter`
+                的参数（如 ``omega``、``switch_prob``）。
+        """
         self.id = track_id
-        self.kf = KalmanBoxFilter(box, dt=dt)
+        self.motion_model = str(motion_model).lower()
+        # 统一走工厂：两种滤波器对外都是 predict / update / box / gating_distance
+        self.kf = make_box_filter(box, dt=dt, motion_model=self.motion_model, **filter_kwargs)
         self.hits = 1
         self.age = 1
         self.time_since_update = 0
@@ -93,6 +111,9 @@ class SORTTracker:
         gate_chi2: float = 9.4877,
         dt: float = 1.0,
         use_gating: bool = True,
+        motion_model: str = "kf",
+        imm_omega: float = 0.6,
+        imm_switch_prob: float = 0.05,
     ) -> None:
         """
         Args:
@@ -105,13 +126,24 @@ class SORTTracker:
             dt: 状态转移的时间步长，帧间等间隔时取 1。
             use_gating: 是否启用马氏距离门控。关掉后退化为"纯 IoU + 卡尔曼"，
                 可用于消融实验，观察门控到底挡掉了什么。
+            motion_model: 预测步运动模型：``"kf"``（默认 CV 卡尔曼）或
+                ``"imm"``（CV + CT± 交互多模型，适合频繁机动目标）。
+            imm_omega: ``motion_model="imm"`` 时 CT± 的固定角速度幅值（rad/帧）。
+            imm_switch_prob: ``motion_model="imm"`` 时的模型切换概率。
         """
+        key = str(motion_model).lower()
+        if key not in ("kf", "kalman", "imm"):
+            raise ValueError(f"未知 motion_model={motion_model!r}，可选 'kf' 或 'imm'")
         self.iou_threshold = iou_threshold
         self.max_age = max_age
         self.min_hits = min_hits
         self.gate_chi2 = gate_chi2
         self.dt = dt
         self.use_gating = use_gating
+        self.motion_model = key
+        self._filter_kwargs = (
+            {"omega": imm_omega, "switch_prob": imm_switch_prob} if key == "imm" else {}
+        )
         self.tracks: list[SortTrack] = []
         self._next_id = 0
         self.frame_count = 0
@@ -161,9 +193,14 @@ class SORTTracker:
         for t_idx, d_idx in matched_u:
             unconfirmed[t_idx].update(dets[d_idx])
 
-        # 5) 仍未匹配的检测：新建轨迹
+        # 5) 仍未匹配的检测：新建轨迹（沿用本跟踪器选定的预测模型）
         for d_idx in rest:
-            self.tracks.append(SortTrack(self._next_id, dets[d_idx], dt=self.dt))
+            self.tracks.append(
+                SortTrack(
+                    self._next_id, dets[d_idx], dt=self.dt,
+                    motion_model=self.motion_model, **self._filter_kwargs,
+                )
+            )
             self._next_id += 1
 
         # 6) 清理：连续 max_age 帧没有检测的轨迹删除

@@ -51,7 +51,7 @@
 | **模板匹配** | `vision.matching` | NCC 响应图（FFT / 直接卷积双路径）、多尺度、峰值抑制 |
 | 目标检测后处理 | `vision.detection` | IoU 矩阵、NMS、Soft-NMS |
 | 检测评测 | `vision.detection` | AP / mAP（COCO 风格 all-point 插值） |
-| 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）+ 128 维 ReID 可插拔特征与 λ 加权混合代价** |
+| 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）+ 128 维 ReID 可插拔特征与 λ 加权混合代价 + 框级 IMM 预测步（CV + CT±，可插拔到三种跟踪器）** |
 | 跟踪评测 | `projects/motion_detect` | MOTA / IDSW / Frag / MT / ML |
 | 非线性状态估计 | `vision.estimation` | **EKF**（解析 Jacobian + Joseph 协方差）、**UKF**（无迹变换 + 缩放 sigma 点）、**IMM 交互多模型**（CV + CT± 并行滤波 + 马尔可夫切换 + 似然加权混合）、CTRV/CV/CT 运动模型（含 ω→0 极限）、笛卡尔/极坐标观测 |
 | 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM / **MS-SSIM**（5 级多尺度 l/c/s 分解，Wang 2003 权重；超分、去噪评测） |
@@ -143,6 +143,7 @@ python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
 python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹配
 python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
 python projects/motion_detect/demo_reid.py     # 128 维 ReID + λ 加权混合代价 + 可插拔 CNN 接口
+python projects/motion_detect/demo_imm_tracking.py # 框级 IMM 接入 SORT/DeepSORT/ReID（机动+遮挡对比）
 python examples/demo_metrics.py                # PSNR / SSIM / MS-SSIM 对高频噪声、低频块交换、模糊的排序差异
 python examples/demo_filtering.py              # 线性 KF / EKF / UKF / IMM 对比 + 极坐标奇点 + 机动切换
 python projects/camera_calib/demo.py       # 角点检测 + 张正友标定 + 5 参数畸变去畸变
@@ -183,10 +184,12 @@ cv-toolbox/
 │   ├── doc_scan/           文档透视矫正：单应变换 + 直线拟合
 │   ├── motion_detect/      运动目标检测：背景建模 + IoU / SORT / DeepSORT / ReID 跟踪
 │   │   ├── kalman.py         8 维线性卡尔曼（常量速度模型）
+│   │   ├── imm_box.py        9 维框级 IMM（CV + CT±）+ 滤波器工厂，可插拔预测步
 │   │   ├── sort_tracker.py   SORT：预测 + 两阶段匹配 + 马氏门控
 │   │   ├── appearance.py     48 维全局 HSV 直方图 + Bhattacharyya + 特征库
 │   │   ├── reid.py           128 维可插拔 ReID + 余弦距离 + λ 加权混合代价
 │   │   ├── deepsort.py       外观级联 + IoU 兜底（二选一）
+│   │   ├── demo_imm_tracking.py  框级 IMM 接入三种跟踪器的机动/遮挡实测对比
 │   │   └── track_metrics.py  MOTA / IDSW / MT / ML / Frag
 │   ├── camera_calib/       相机标定：张正友 + 5 参数畸变矫正
 │   │   ├── calib.py          DLT 单应 / 内参线性解 / LM 精修 / 5 参数 Brown–Conrady + 牛顿法去畸变
@@ -200,7 +203,7 @@ cv-toolbox/
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 407 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF/IMM 状态估计、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
+├── tests/                # 419 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF/IMM 状态估计、框级 IMM 与跟踪器集成、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -754,6 +757,7 @@ RANSAC；单次 ~40–60 ms 让 6 点采样 RANSAC 成本很高，实际更常�
 | 组件 | 作用 | 关键设计 |
 |---|---|---|
 | `kalman.KalmanBoxFilter` | 8 维常量速度模型，遮挡期间外推位置 | 协方差用 **Joseph 形式**更新，数百帧后仍对称正定 |
+| `imm_box.IMMBoxFilter` | 9 维框级 CV + CT+ + CT− 交互多模型（``[cx,cy,w,h,vx,vy,vw,vh,ω]``） | 与 `KalmanBoxFilter` 接口一致；尺度自适应噪声 + 宽高正约束；门控取三模型马氏距离最小值；工厂 `make_box_filter` / 参数 `motion_model="imm"` 可直插 SORT/DeepSORT/HybridReID |
 | `sort_tracker.SORTTracker` | 预测 → 两阶段匹配 → 生命周期管理 | 已确认轨迹先匹配；**马氏距离门控**挡掉"位置离谱但 IoU 尚可"的配对 |
 | `track_metrics` | MOTA / IDSW / MT / ML / Frag | 逐帧 IoU 匹配后按 GT 身份累计 ID 跳变 |
 | `appearance` / `reid` | 外观描述子：48 维全局 HSV 与 128 维空间直方图 | 后者 ``4×4`` 块 × H/S 各 4 bin，L2 归一化；前者分不开的同色不同布局，后者距离达 1.0 |
@@ -838,6 +842,23 @@ EKF/UKF 均值 0.389/0.388 px，差异 <0.003 px。**温和非线性下两者精
 右转段 CT− **0.55**，模型概率直接给出机动模式的可解释读数。代价是每步 ``r``
 倍滤波开销，且需预先给定典型转弯率 ``±ω`` 与切换概率。
 
+**框级 IMM 接入跟踪器**（`projects/motion_detect/imm_box.py`）：把上述思想扩到 9 维
+检测框状态 ``[cx,cy,w,h,vx,vy,vw,vh,ω]``——中心按 CV / CT± 圆弧推进、宽高仍匀速
+变化，观测 ``[cx,cy,w,h]``；三模型共享状态空间，直接复用 `IMMFilter`。对外接口与
+`KalmanBoxFilter` 完全一致，因此 `SORTTracker` / `DeepSortTracker` /
+`HybridReIDTracker` 只需传 ``motion_model="imm"``（可配 ``imm_omega``、
+``imm_switch_prob``）即可替换预测步，关联层零改动；门控取三模型马氏距离平方的
+**最小值**（"任一模型能解释即放行"）。
+
+**实测**（`projects/motion_detect/demo_imm_tracking.py`，直走 → 左转 → 直走 → 右转 →
+直走 + 左转中段 5 帧遮挡，``±ω=0.3``、检测噪声 0.5 px，KF/IMM 同参
+``iou_threshold=0.1``）：SORT 的 CV 卡尔曼 **MOTA 0.890 / IDSW 6 / 中心 RMSE 2.19 px**，
+IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.82/0.81/0.76、
+左转段 CT+ 0.79、右转段 CT− 0.81。相同序列下 `DeepSortTracker` 与
+`HybridReIDTracker` 换 IMM 后 MOTA 均由 0.110/0.890 升到 **0.950**、IDSW 归零。
+局限：长时间无观测时模型概率按转移矩阵扩散到近似均匀，交互混合会把三条圆弧平均成
+直线，外推精度下降（需配合外观证据或冻结模型概率）。
+
 ## 设计取舍与已知局限
 
 主动写清楚边界，比包装成"完美方案"更靠谱：
@@ -865,10 +886,11 @@ EKF/UKF 均值 0.389/0.388 px，差异 <0.003 px。**温和非线性下两者精
   红外、医学等专用场景应重新标定权重，或退回单尺度 SSIM。多级下采样用 ``2×2``
   均值而非 Wang 原文的二项式 5 抽 1 滤波器（效果接近，纯 NumPy 更可复现），
   最小尺度不足高斯窗时会自动减少级数。
-- **跟踪用的卡尔曼是线性模型**：`projects/motion_detect/kalman.py` 只建模匀速运动，
-  目标急转弯/加速时会外推失准；非线性场景可换 `vision.estimation` 的 EKF/UKF，
-  机动目标在直走/转弯间切换时用 `IMMFilter` 的 CV + CT± 多模型。但 IMM 的
-  ``±ω`` 与转移概率仍需按场景标定，且未与 SORT/DeepSORT 的数据关联层集成。
+- **跟踪用的默认卡尔曼是线性模型**：`projects/motion_detect/kalman.py` 只建模匀速运动，
+  目标急转弯/加速时会外推失准；机动目标传 ``motion_model="imm"`` 即可换用
+  `imm_box.IMMBoxFilter`（CV + CT± 三模型，已接入 SORT/DeepSORT/HybridReID）。
+  但 IMM 的 ``±ω`` 与转移概率仍需按场景标定，且无观测长遮挡下模型概率扩散会削弱
+  外推精度（见上一节）；`vision.estimation` 的 EKF/UKF 则面向一般非线性状态估计。
   `deepsort.py` 用的是 48 维手工 HSV 直方图（无空间信息，同色不同
   布局分不开）；`reid.py` 把它扩到 128 维空间直方图并做了 λ 加权混合代价，但
   **默认特征仍是手工的，不是 CNN ReID**——同款衣服不同人、严重形变、跨摄像头
@@ -931,6 +953,7 @@ EKF/UKF 均值 0.389/0.388 px，差异 <0.003 px。**温和非线性下两者精
 - [x] MS-SSIM 多尺度结构相似性（5 级 l/c/s 分解 + Wang 2003 权重 + 自动降尺度）
 - [x] EKF/UKF 非线性状态估计（CTRV 运动 + 笛卡尔/极坐标观测，纯 NumPy）
 - [x] IMM 交互多模型滤波（CV + CT± 并行滤波 + 马尔可夫切换 + 似然加权混合）
+- [x] 框级 IMM 预测步接入 SORT / DeepSORT / HybridReID（``motion_model="imm"``，关联层零改动）
 
 ## 参考
 

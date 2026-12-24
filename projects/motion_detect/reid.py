@@ -308,8 +308,10 @@ class HybridReIDTrack(SortTrack):
         descriptor: np.ndarray | None = None,
         gallery_size: int = 8,
         dt: float = 1.0,
+        motion_model: str = "kf",
+        **filter_kwargs,
     ) -> None:
-        super().__init__(track_id, box, dt=dt)
+        super().__init__(track_id, box, dt=dt, motion_model=motion_model, **filter_kwargs)
         self.gallery = ReIDGallery(size=gallery_size)
         self.gallery.update(descriptor)
 
@@ -338,6 +340,9 @@ class HybridReIDTracker(SORTTracker):
         appearance_threshold: 余弦距离阈值（``[0,2]``），超过视为异目标。
         max_age: 轨迹无检测保留帧数，必须大于最长遮挡（见 demo_deepsort）。
         gate_chi2: 马氏距离门限（4 自由度卡方 95% = 9.4877）。
+        motion_model: 预测步运动模型 ``"kf"`` / ``"imm"``，见 :class:`SORTTracker`。
+        imm_omega: IMM 的 CT± 角速度幅值（仅 ``motion_model="imm"`` 生效）。
+        imm_switch_prob: IMM 的模型切换概率（仅 ``motion_model="imm"`` 生效）。
     """
 
     def __init__(
@@ -350,9 +355,14 @@ class HybridReIDTracker(SORTTracker):
         gate_chi2: float = 9.4877,
         dt: float = 1.0,
         gallery_size: int = 8,
+        motion_model: str = "kf",
+        imm_omega: float = 0.6,
+        imm_switch_prob: float = 0.05,
     ) -> None:
         super().__init__(
-            max_age=max_age, min_hits=min_hits, gate_chi2=gate_chi2, dt=dt
+            max_age=max_age, min_hits=min_hits, gate_chi2=gate_chi2, dt=dt,
+            motion_model=motion_model, imm_omega=imm_omega,
+            imm_switch_prob=imm_switch_prob,
         )
         if not 0.0 <= float(lambd) <= 1.0:
             raise ValueError(f"λ 必须在 [0,1]，得到 {lambd}")
@@ -384,9 +394,11 @@ class HybridReIDTracker(SORTTracker):
         if descriptors is not None:
             descs = np.asarray(descriptors, dtype=np.float64).reshape(len(dets), -1)
         elif image is not None:
-            descs = np.asarray(self.extractor(image, dets), dtype=np.float64).reshape(
-                len(dets), -1
-            )
+            descs = np.asarray(self.extractor(image, dets), dtype=np.float64)
+            # 空检测时 extractor 返回 (0, D)，reshape(0, -1) 在 NumPy 中会报错，
+            # 因此已是合法二维形状时直接保留，避免遮挡帧崩溃。
+            if descs.ndim != 2 or descs.shape[0] != len(dets):
+                descs = descs.reshape(len(dets), -1) if len(dets) else np.zeros((0, 0))
         else:
             descs = np.zeros((len(dets), 0), dtype=np.float64)
         has_desc = descs.shape[0] == len(dets) and descs.shape[1] > 0
@@ -441,6 +453,7 @@ class HybridReIDTracker(SORTTracker):
                     self._next_id, dets[d_idx],
                     descriptor=descs[d_idx] if has_desc else None,
                     gallery_size=self.gallery_size, dt=self.dt,
+                    motion_model=self.motion_model, **self._filter_kwargs,
                 )
             )
             self._next_id += 1

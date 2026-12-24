@@ -782,6 +782,20 @@ class IMMFilter:
             P += w[j] * (mdl.P + d @ d.T)
         return 0.5 * (P + P.T)
 
+    def recombine(self) -> np.ndarray:
+        """外部直接修改各模型状态后，重新计算混合输出 ``(x, P)``。
+
+        跟踪器里常有物理约束（如检测框宽高必须 > 0）需要直接裁剪某个模型的
+        状态分量；裁剪会破坏 ``IMMFilter`` 内部缓存的 ``_x / _P``，调用本方法
+        即可按当前模型概率重新混合，而不必额外推进一帧。
+
+        Returns:
+            刷新后的 ``(n,)`` 混合状态估计。
+        """
+        self._x = self._mix_states()
+        self._P = self._mix_covs()
+        return self._x.copy()
+
     def predict(self) -> np.ndarray:
         """一步交互 + 各模型外推 + 模型概率先验预测。
 
