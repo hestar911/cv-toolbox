@@ -343,6 +343,7 @@ class HybridReIDTracker(SORTTracker):
         motion_model: 预测步运动模型 ``"kf"`` / ``"imm"``，见 :class:`SORTTracker`。
         imm_omega: IMM 的 CT± 角速度幅值（仅 ``motion_model="imm"`` 生效）。
         imm_switch_prob: IMM 的模型切换概率（仅 ``motion_model="imm"`` 生效）。
+        imm_freeze_on_miss: 连续缺检帧是否冻结 IMM 模型概率（见 :class:`SORTTracker`）。
     """
 
     def __init__(
@@ -358,11 +359,13 @@ class HybridReIDTracker(SORTTracker):
         motion_model: str = "kf",
         imm_omega: float = 0.6,
         imm_switch_prob: float = 0.05,
+        imm_freeze_on_miss: bool = True,
     ) -> None:
         super().__init__(
             max_age=max_age, min_hits=min_hits, gate_chi2=gate_chi2, dt=dt,
             motion_model=motion_model, imm_omega=imm_omega,
             imm_switch_prob=imm_switch_prob,
+            imm_freeze_on_miss=imm_freeze_on_miss,
         )
         if not 0.0 <= float(lambd) <= 1.0:
             raise ValueError(f"λ 必须在 [0,1]，得到 {lambd}")
@@ -404,7 +407,8 @@ class HybridReIDTracker(SORTTracker):
         has_desc = descs.shape[0] == len(dets) and descs.shape[1] > 0
 
         for trk in self.tracks:
-            trk.predict()
+            freeze = self.imm_freeze_on_miss and trk.time_since_update > 0
+            trk.predict(interact=not freeze)
 
         matched: list[tuple[int, int]] = []
         remaining = np.arange(len(dets))

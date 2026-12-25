@@ -283,14 +283,35 @@ class IMMBoxFilter:
                 mdl.x[7] = 0.0
         self.imm.recombine()
 
-    def predict(self) -> np.ndarray:
-        """交互 + 三模型外推一步（无检测时照常调用，穿越遮挡）。
+    def predict(self, interact: bool = True) -> np.ndarray:
+        """三模型外推一步；``interact=False`` 时冻结模型概率（长遮挡模式持久化）。
+
+        Args:
+            interact: 为 ``True``（默认）执行标准 IMM 交互混合与马尔可夫概率扩散；
+                为 ``False`` 调用 :meth:`predict_no_observation`，各模型独立外推、
+                ``μ`` 保持不变，避免长遮挡期间概率趋匀把圆弧平均成直线。
+
+        Returns:
+            混合后的 ``(9,)`` 状态估计。
+        """
+        if interact:
+            self._refresh_noise()
+            x = self.imm.predict()
+            self._enforce_positive_size()
+            return x
+        return self.predict_no_observation()
+
+    def predict_no_observation(self) -> np.ndarray:
+        """无观测外推：各模型独立推进 + 冻结模型概率 + 宽高正约束。
+
+        对应 :meth:`algobox.vision.estimation.IMMFilter.predict_no_observation`
+        的框级封装，供跟踪器在连续缺检帧使用。
 
         Returns:
             混合后的 ``(9,)`` 状态估计。
         """
         self._refresh_noise()
-        x = self.imm.predict()
+        x = self.imm.predict_no_observation()
         self._enforce_positive_size()
         return x
 

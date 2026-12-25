@@ -796,6 +796,26 @@ class IMMFilter:
         self._P = self._mix_covs()
         return self._x.copy()
 
+    def predict_no_observation(self) -> np.ndarray:
+        """无观测外推：各模型独立预测，跳过交互混合与模型概率马尔可夫扩散。
+
+        标准 IMM 的 ``predict`` 假设"模式也可能在步间随机切换"，因此每步都用
+        ``μ_pred = Πᵀμ`` 扩散概率，并把三个模型的状态按混合概率平均成下一步初值。
+        在**连续多帧没有观测**的遮挡期，这个假设会带来系统性偏差：概率迅速趋向
+        均匀，几条不同曲率的轨迹被平均成近似直线，目标回归时预测框已偏离圆弧。
+
+        本方法对应"无观测期间模式保持不变"（相当于暂时把转移矩阵置为单位阵）：
+        每个模型只用自己的 ``f / Q`` 外推，``μ`` 冻结，最后按 :meth:`recombine`
+        重新输出混合估计与协方差（协方差含模型间均值差，仍会随遮挡增长而变宽，
+        保证门控不会过紧）。检测回归后的下一次 ``predict`` 自动恢复标准交互。
+
+        Returns:
+            混合后的 ``(n,)`` 状态估计。
+        """
+        for mdl in self.models:
+            mdl.predict()
+        return self.recombine()
+
     def predict(self) -> np.ndarray:
         """一步交互 + 各模型外推 + 模型概率先验预测。
 

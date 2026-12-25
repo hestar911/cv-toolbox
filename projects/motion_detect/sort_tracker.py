@@ -71,9 +71,18 @@ class SortTrack:
         self.age = 1
         self.time_since_update = 0
 
-    def predict(self) -> None:
-        """推进一帧（无检测也照常调用，用于穿越遮挡）。"""
-        self.kf.predict()
+    def predict(self, interact: bool = True) -> None:
+        """推进一帧（无检测也照常调用，用于穿越遮挡）。
+
+        Args:
+            interact: 仅对 IMM 滤波器有意义。为 ``False`` 时调用
+                ``predict_no_observation()``，各运动模型独立外推、冻结模型概率；
+                CV 卡尔曼无模式概率，两种口径完全等价。
+        """
+        if interact:
+            self.kf.predict()
+        else:
+            self.kf.predict_no_observation()
         self.age += 1
         self.time_since_update += 1
 
@@ -114,6 +123,7 @@ class SORTTracker:
         motion_model: str = "kf",
         imm_omega: float = 0.6,
         imm_switch_prob: float = 0.05,
+        imm_freeze_on_miss: bool = True,
     ) -> None:
         """
         Args:
@@ -130,6 +140,9 @@ class SORTTracker:
                 ``"imm"``（CV + CT± 交互多模型，适合频繁机动目标）。
             imm_omega: ``motion_model="imm"`` 时 CT± 的固定角速度幅值（rad/帧）。
             imm_switch_prob: ``motion_model="imm"`` 时的模型切换概率。
+            imm_freeze_on_miss: 连续缺检帧是否冻结 IMM 模型概率（不做交互混合）。
+                默认 ``True``：遮挡期间假定机动模式不变，避免概率趋匀、圆弧被平均成
+                直线；设 ``False`` 可复现每帧都做标准交互混合的消融基线。
         """
         key = str(motion_model).lower()
         if key not in ("kf", "kalman", "imm"):
@@ -141,6 +154,7 @@ class SORTTracker:
         self.dt = dt
         self.use_gating = use_gating
         self.motion_model = key
+        self.imm_freeze_on_miss = bool(imm_freeze_on_miss)
         self._filter_kwargs = (
             {"omega": imm_omega, "switch_prob": imm_switch_prob} if key == "imm" else {}
         )
@@ -165,8 +179,10 @@ class SORTTracker:
         dets = np.asarray(detections, dtype=np.float64).reshape(-1, 4)
 
         # 0) 所有轨迹先做一步预测（遮挡期间这就是唯一的运动来源）
+        #    连续缺检的轨迹用"无观测外推"冻结 IMM 模型概率，避免多路圆弧被平均成直线
         for trk in self.tracks:
-            trk.predict()
+            freeze = self.imm_freeze_on_miss and trk.time_since_update > 0
+            trk.predict(interact=not freeze)
 
         # 1) 按"是否已确认"分成两组：已确认的先匹配，优先级更高
         confirmed = [t for t in self.tracks if t.hits >= self.min_hits]

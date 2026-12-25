@@ -186,6 +186,55 @@ class TestIMMBoxFilter(unittest.TestCase):
         np.testing.assert_allclose(F, J, atol=1e-6)
         np.testing.assert_allclose(F[8, :], 0.0, atol=1e-12)
 
+    def test_predict_no_observation_freezes_mode_and_keeps_arc(self) -> None:
+        """无观测外推冻结模型概率、沿原圆弧继续外推，且协方差随遮挡增长。"""
+        gt, _, dets, _ = make_turning_clip(omega=0.3, occlusion=(999, 1000))
+        f = IMMBoxFilter(dets[0][0], dt=1.0, omega=0.3)
+        for k in range(1, 16):
+            f.predict()
+            f.update(dets[k][0])
+        mu_before = f.mode_probabilities
+        P_before = np.trace(f.imm.covariance)
+        for _ in range(10):
+            f.predict_no_observation()
+        np.testing.assert_allclose(f.mode_probabilities, mu_before, atol=1e-12)
+        self.assertGreater(f.turn_rate, 0.2)
+        self.assertGreater(np.trace(f.imm.covariance), P_before)
+        # 遮挡 10 帧后仍应贴近真值圆弧；与标准交互混合做相对对照
+        freeze_err = float(np.linalg.norm(f.box[:2] - gt[25][0, :2]))
+        f_interact = IMMBoxFilter(dets[0][0], dt=1.0, omega=0.3)
+        for k in range(1, 16):
+            f_interact.predict()
+            f_interact.update(dets[k][0])
+        for _ in range(10):
+            f_interact.predict()
+        interact_err = float(np.linalg.norm(f_interact.box[:2] - gt[25][0, :2]))
+        self.assertLess(freeze_err, 10.0)
+        self.assertLess(freeze_err, 0.5 * interact_err)
+
+    def test_predict_interact_false_equals_no_observation(self) -> None:
+        """predict(interact=False) 与 predict_no_observation() 数值完全一致。"""
+        f1 = IMMBoxFilter(np.array([10.0, 10.0, 30.0, 30.0]), omega=0.3)
+        f2 = IMMBoxFilter(np.array([10.0, 10.0, 30.0, 30.0]), omega=0.3)
+        for f in (f1, f2):
+            f.predict()
+            f.update(np.array([13.0, 12.0, 33.0, 32.0]))
+        np.testing.assert_allclose(f1.predict(interact=False), f2.predict_no_observation())
+        np.testing.assert_allclose(f1.mode_probabilities, f2.mode_probabilities)
+
+    def test_kalman_no_observation_alias(self) -> None:
+        """CV 卡尔曼的无观测接口与 predict 等价（无模式概率可扩散）。"""
+        kf = KalmanBoxFilter(np.array([10.0, 20.0, 30.0, 40.0]))
+        kf.predict()
+        kf.update(np.array([15.0, 20.0, 35.0, 40.0]))
+        kf.predict()
+        expected = kf.box.copy()
+        kf2 = KalmanBoxFilter(np.array([10.0, 20.0, 30.0, 40.0]))
+        kf2.predict()
+        kf2.update(np.array([15.0, 20.0, 35.0, 40.0]))
+        kf2.predict_no_observation()
+        np.testing.assert_allclose(kf2.box, expected)
+
     def test_invalid_params(self) -> None:
         """非法角速度/切换概率/噪声倍率抛 ValueError。"""
         box = np.array([0.0, 0.0, 20.0, 20.0])
@@ -257,6 +306,42 @@ class TestIMMTrackerIntegration(unittest.TestCase):
             self.assertEqual(m["idsw"], 0)
             self.assertEqual(m["n_pred_ids"], 1)
             self.assertGreater(m["mota"], 0.9)
+
+    def test_freeze_on_miss_reduces_idsw_long_occlusion(self) -> None:
+        """15 帧长遮挡消融：无观测冻结模型概率应优于标准交互与 CV 卡尔曼。"""
+        gt_boxes, gt_ids, dets, _ = make_turning_clip(occlusion=(25, 40))
+        common = dict(min_hits=1, max_age=30, iou_threshold=0.1)
+        metrics = {}
+        for name, model, freeze in [
+            ("kf", "kf", True), ("imm_interact", "imm", False), ("imm_freeze", "imm", True)
+        ]:
+            tracker = SORTTracker(
+                motion_model=model, imm_omega=0.3,
+                imm_freeze_on_miss=freeze, **common,
+            )
+            out = [tracker.update(d) for d in dets]
+            metrics[name] = evaluate_tracking(gt_boxes, gt_ids, out)
+        self.assertEqual(metrics["imm_freeze"]["idsw"], 0)
+        self.assertGreater(metrics["imm_interact"]["idsw"], 0)
+        self.assertGreater(metrics["kf"]["idsw"], 0)
+        self.assertGreater(metrics["imm_freeze"]["mota"], metrics["imm_interact"]["mota"])
+        self.assertGreater(metrics["imm_interact"]["mota"], metrics["kf"]["mota"])
+
+    def test_appearance_trackers_support_freeze_on_miss(self) -> None:
+        """DeepSORT / HybridReID 同样接受 imm_freeze_on_miss 开关。"""
+        gt_boxes, gt_ids, dets, frames = make_turning_clip(occlusion=(25, 40))
+        for cls in (DeepSortTracker, HybridReIDTracker):
+            kwargs = dict(
+                min_hits=1, max_age=30, appearance_threshold=0.5,
+                motion_model="imm", imm_omega=0.3, imm_freeze_on_miss=True,
+            )
+            if cls is DeepSortTracker:
+                kwargs["iou_threshold"] = 0.1
+            tracker = cls(**kwargs)
+            out = [tracker.update(d, image=img) for d, img in zip(dets, frames)]
+            m = evaluate_tracking(gt_boxes, gt_ids, out)
+            self.assertEqual(m["idsw"], 0)
+            self.assertGreater(m["mota"], 0.75)
 
     def test_invalid_motion_model_in_trackers(self) -> None:
         """三种跟踪器均拒绝未知运动模型名称。"""

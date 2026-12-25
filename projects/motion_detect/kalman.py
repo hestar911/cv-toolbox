@@ -143,6 +143,14 @@ class KalmanBoxFilter:
         self._enforce_positive_size()
         return self.x.ravel()
 
+    def predict_no_observation(self) -> np.ndarray:
+        """无观测外推接口，与 :class:`~projects.motion_detect.imm_box.IMMBoxFilter` 对齐。
+
+        常量速度模型本身没有"模式概率"可扩散，因此直接等价于 :meth:`predict`，
+        这样跟踪器可以用同一套调用口径处理两种滤波器，不必做类型判断。
+        """
+        return self.predict()
+
     def update(self, box_xyxy: np.ndarray) -> None:
         """用一帧检测修正状态（卡尔曼增益 + Joseph 形式协方差更新）。
 

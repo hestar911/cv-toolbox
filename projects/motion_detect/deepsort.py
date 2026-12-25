@@ -92,6 +92,7 @@ class DeepSortTracker(SORTTracker):
         motion_model: str = "kf",
         imm_omega: float = 0.6,
         imm_switch_prob: float = 0.05,
+        imm_freeze_on_miss: bool = True,
     ) -> None:
         """
         Args:
@@ -111,6 +112,7 @@ class DeepSortTracker(SORTTracker):
             motion_model: 预测步运动模型 ``"kf"`` / ``"imm"``，见 :class:`SORTTracker`。
             imm_omega: IMM 的 CT± 角速度幅值（仅 ``motion_model="imm"`` 生效）。
             imm_switch_prob: IMM 的模型切换概率（仅 ``motion_model="imm"`` 生效）。
+            imm_freeze_on_miss: 连续缺检帧是否冻结 IMM 模型概率（见 :class:`SORTTracker`）。
         """
         super().__init__(
             iou_threshold=iou_threshold,
@@ -122,6 +124,7 @@ class DeepSortTracker(SORTTracker):
             motion_model=motion_model,
             imm_omega=imm_omega,
             imm_switch_prob=imm_switch_prob,
+            imm_freeze_on_miss=imm_freeze_on_miss,
         )
         self.appearance_threshold = appearance_threshold
         self.gallery_size = gallery_size
@@ -156,9 +159,10 @@ class DeepSortTracker(SORTTracker):
             descs = np.zeros((len(dets), 0), dtype=np.float64)
         has_desc = descs.shape[0] == len(dets) and descs.shape[1] > 0
 
-        # 0) 全部轨迹先预测一步
+        # 0) 全部轨迹先预测一步（连续缺检时冻结 IMM 模型概率）
         for trk in self.tracks:
-            trk.predict()
+            freeze = self.imm_freeze_on_miss and trk.time_since_update > 0
+            trk.predict(interact=not freeze)
 
         matched: list[tuple[int, int]] = []          # (轨迹下标, 检测下标)
         remaining = np.arange(len(dets))

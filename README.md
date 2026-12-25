@@ -203,7 +203,7 @@ cv-toolbox/
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 419 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF/IMM 状态估计、框级 IMM 与跟踪器集成、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
+├── tests/                # 424 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF/IMM 状态估计、框级 IMM / 无观测模式持久化与跟踪器集成、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -850,14 +850,24 @@ EKF/UKF 均值 0.389/0.388 px，差异 <0.003 px。**温和非线性下两者精
 ``imm_switch_prob``）即可替换预测步，关联层零改动；门控取三模型马氏距离平方的
 **最小值**（"任一模型能解释即放行"）。
 
+针对长遮挡，另加**无观测模式持久化**（``imm_freeze_on_miss=True``，默认开启）：
+标准 IMM 每帧都按 ``μ_pred = Πᵀμ`` 扩散模型概率并做交互混合，连续缺检会让 ``μ``
+趋近均匀、三条不同曲率的圆弧被平均成直线。连续缺检帧改走
+:meth:`IMMFilter.predict_no_observation`——各模型只用自己的 ``f / Q`` 独立外推、
+``μ`` 冻结，输出协方差仍由 :meth:`~IMMFilter.recombine` 混合（含模型间均值差，
+随遮挡变宽，门控不会过紧）；检测回归后自动恢复标准交互。设
+``imm_freeze_on_miss=False`` 即可复现标准 IMM 消融基线。
+
 **实测**（`projects/motion_detect/demo_imm_tracking.py`，直走 → 左转 → 直走 → 右转 →
 直走 + 左转中段 5 帧遮挡，``±ω=0.3``、检测噪声 0.5 px，KF/IMM 同参
 ``iou_threshold=0.1``）：SORT 的 CV 卡尔曼 **MOTA 0.890 / IDSW 6 / 中心 RMSE 2.19 px**，
 IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.82/0.81/0.76、
 左转段 CT+ 0.79、右转段 CT− 0.81。相同序列下 `DeepSortTracker` 与
 `HybridReIDTracker` 换 IMM 后 MOTA 均由 0.110/0.890 升到 **0.950**、IDSW 归零。
-局限：长时间无观测时模型概率按转移矩阵扩散到近似均匀，交互混合会把三条圆弧平均成
-直线，外推精度下降（需配合外观证据或冻结模型概率）。
+
+**长遮挡消融**（同 demo，遮挡延长到 15 帧）：CV 卡尔曼 **MOTA 0.800 / IDSW 5**，
+标准交互 IMM（``imm_freeze_on_miss=False``）**0.840 / IDSW 1**，无观测冻结概率
+**0.850 / IDSW 0**，说明冻结策略把长遮挡下的残余 ID 切换也消掉了。
 
 ## 设计取舍与已知局限
 
@@ -889,8 +899,10 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
 - **跟踪用的默认卡尔曼是线性模型**：`projects/motion_detect/kalman.py` 只建模匀速运动，
   目标急转弯/加速时会外推失准；机动目标传 ``motion_model="imm"`` 即可换用
   `imm_box.IMMBoxFilter`（CV + CT± 三模型，已接入 SORT/DeepSORT/HybridReID）。
-  但 IMM 的 ``±ω`` 与转移概率仍需按场景标定，且无观测长遮挡下模型概率扩散会削弱
-  外推精度（见上一节）；`vision.estimation` 的 EKF/UKF 则面向一般非线性状态估计。
+  但 IMM 的 ``±ω`` 与转移概率仍需按场景标定；默认开启的 ``imm_freeze_on_miss``
+  假定遮挡期间机动模式不变，若目标恰在看不见时换模式，回归瞬间会有一段滞后
+  （关掉则退化为概率扩散、圆弧被平均的风险）；`vision.estimation` 的 EKF/UKF
+  则面向一般非线性状态估计。
   `deepsort.py` 用的是 48 维手工 HSV 直方图（无空间信息，同色不同
   布局分不开）；`reid.py` 把它扩到 128 维空间直方图并做了 λ 加权混合代价，但
   **默认特征仍是手工的，不是 CNN ReID**——同款衣服不同人、严重形变、跨摄像头
@@ -954,6 +966,7 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
 - [x] EKF/UKF 非线性状态估计（CTRV 运动 + 笛卡尔/极坐标观测，纯 NumPy）
 - [x] IMM 交互多模型滤波（CV + CT± 并行滤波 + 马尔可夫切换 + 似然加权混合）
 - [x] 框级 IMM 预测步接入 SORT / DeepSORT / HybridReID（``motion_model="imm"``，关联层零改动）
+- [x] 无观测模式持久化（``predict_no_observation`` + ``imm_freeze_on_miss``，扛长遮挡）
 
 ## 参考
 

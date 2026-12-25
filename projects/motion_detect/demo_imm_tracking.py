@@ -164,9 +164,31 @@ def section_gating_and_limit() -> None:
     print(f"  马氏距离平方（取三模型最小值）：近框 {d2[0]:.2f}，远框 {d2[1]:.1f}"
           f"（门限 9.4877）")
     print("  → 只要 CV 或某个 CT 模型能解释观测就放行，避免机动瞬间误拒正确检测。")
-    print("  局限：长时间无观测时，IMM 的模型概率会按转移矩阵扩散到近似均匀，"
-          "交互混合把三条圆弧平均成直线，外推精度下降；实际系统常配合"
-          "「外观/ReID 证据」或「无观测时冻结模型概率」处理。")
+    print("  标准 IMM 的局限：长时间无观测时模型概率会按转移矩阵扩散到近似均匀，"
+          "交互混合把三条圆弧平均成直线，外推精度下降；下一节给出冻结策略的对照。")
+
+
+def section_long_occlusion_ablation() -> None:
+    """长遮挡消融：标准交互 vs 无观测冻结模型概率（imm_freeze_on_miss）。"""
+    print("\n" + "=" * 78)
+    print("4. 长遮挡消融：无观测时冻结 IMM 模型概率（imm_freeze_on_miss）")
+    print("=" * 78)
+    gt_boxes, gt_ids, dets, _ = make_maneuver_clip(occlusion=(30, 45))
+    common = dict(min_hits=1, max_age=30, iou_threshold=0.1, gate_chi2=9.4877)
+    configs = [
+        ("CV 卡尔曼", dict(motion_model="kf")),
+        ("IMM 标准交互", dict(motion_model="imm", imm_omega=0.3, imm_freeze_on_miss=False)),
+        ("IMM 冻结概率", dict(motion_model="imm", imm_omega=0.3, imm_freeze_on_miss=True)),
+    ]
+    for name, cfg in configs:
+        tracker = SORTTracker(**common, **cfg)
+        out = [tracker.update(d) for d in dets]
+        m = evaluate_tracking(gt_boxes, gt_ids, out)
+        print(f"  {name:<12} MOTA {m['mota']:.3f}  |  IDSW {m['idsw']:>2}  |  "
+              f"轨迹 ID 数 {m['n_pred_ids']:>2}")
+    print("  → 遮挡 15 帧时标准交互的概率仍会扩散；冻结后各模型独立沿圆弧外推、"
+          "μ 保持不变，检测回归时仍能接上原轨迹。该开关默认开启，"
+          "设 False 可复现标准 IMM。")
 
 
 def main() -> None:
@@ -174,9 +196,11 @@ def main() -> None:
     section_sort_kf_vs_imm()
     section_appearance_trackers()
     section_gating_and_limit()
+    section_long_occlusion_ablation()
     print("\n" + "=" * 78)
     print("结论：运动模型管'预测准不准'，关联模型管'匹配对不对'；"
-          "两者解耦后，IMM 可直接替换任意基于框滤波器的预测步。")
+          "两者解耦后，IMM 可直接替换任意基于框滤波器的预测步，"
+          "并通过无观测模式持久化进一步扛住长遮挡。")
     print("=" * 78)
 
 
