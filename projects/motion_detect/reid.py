@@ -20,9 +20,14 @@
     λ=1 → 只看外观：遮挡期间卡尔曼外推再离谱也不影响，但密集场景里两个同色
           目标会互相抢检测；
     λ=0 → 只看位置：等价于 SORT 的马氏距离，目标一减速/转向就断轨；
-    0<λ<1 → 两条线索按可信度线性融合。实测（见 ``demo_reid.py``）：本项目
-    减速遮挡场景里 λ≈0.7 最稳——位置失效时外观仍能撑住，位置可信时又不会
-    被同色目标骗走。
+    0<λ<1 → 两条线索按可信度线性融合。实测（见 ``demo_reid.py``）：常数 λ
+    在减速遮挡场景 λ=0 最好、相向交叉场景 λ=1 最好，无法一个常数兼顾——
+    重现帧的外观被灰色遮挡条污染，此时外观这一票恰好是错的。因此本模块另提供
+    :func:`adaptive_lambd`：按"列最小外观代价"判检测是否被污染、按"外观/位置
+    相对判别优势"逐对调权，输出 ``λ[i,j]`` 矩阵喂给 :func:`fuse_costs`；
+    配合 :class:`ReIDGallery` 的 ``min`` / ``topk`` / ``decay`` 三种检索口径
+    抵抗单帧污染特征入库。默认仍保持原版常数 λ 与 min 检索以向后兼容，
+    传 ``HybridReIDTracker(adaptive=True, gallery_mode="topk")`` 即启用。
 """
 
 from __future__ import annotations
@@ -41,6 +46,7 @@ __all__ = [
     "SpatialHistogramReID",
     "ReIDGallery",
     "fuse_costs",
+    "adaptive_lambd",
     "HybridReIDTrack",
     "HybridReIDTracker",
 ]
@@ -208,26 +214,51 @@ class SpatialHistogramReID:
 
 
 # --------------------------------------------------------------------------- #
-# 多帧特征库：取"与历史任意一帧的最小距离"
+# 多帧特征库：min / top-k / 时间衰减三种检索口径
 # --------------------------------------------------------------------------- #
 class ReIDGallery:
-    """一条轨迹的 128 维特征库（最近 ``size`` 帧），按最小余弦距离检索。
+    """一条轨迹的 128 维特征库（最近 ``size`` 帧），支持三种抗污染检索口径。
 
-    为什么取 min 而不是均值：遮挡、形变、光照会让某几帧特征很差，但只要有
-    一帧和当前检测像，就足以认定同一身份；均值会被坏帧拖偏。这也是原版
-    DeepSORT  gallery 的做法。
+    ``min``（默认，原版 DeepSORT）：取与历史任意一帧的最小余弦距离。遮挡、
+    形变、光照会让某几帧特征很差，但只要有一帧和当前检测像就足以认定同一身份。
+    代价是**一帧污染特征入库后会长期拉低距离**（哪怕它其实对应别的检测）。
+
+    ``topk``：取最小的 ``top_k`` 个距离的均值。要求至少 ``top_k`` 帧里有
+    ``top_k`` 帧相似，单帧偶然吻合不再能一票通过，且比全库均值更抗坏帧。
+
+    ``decay``：按帧龄指数衰减加权平均余弦相似度（越近权重越大），再取
+    ``1 − 加权相似度``。既不让单帧坏特征主导，也不会被久远的历史拖住。
 
     Args:
         size: 保留最近多少帧，默认 8。
+        mode: ``"min"`` / ``"topk"`` / ``"decay"``，默认 ``"min"``（向后兼容）。
+        top_k: ``mode="topk"`` 时取最小的几帧求均值，默认 2。
+        decay: ``mode="decay"`` 的帧龄衰减因子 ``(0,1]``，默认 0.6；
+            越接近 0 越只看最新帧。
     """
 
-    __slots__ = ("_buf", "_size")
+    __slots__ = ("_buf", "_size", "mode", "top_k", "decay")
 
-    def __init__(self, size: int = 8) -> None:
+    def __init__(
+        self,
+        size: int = 8,
+        mode: str = "min",
+        top_k: int = 2,
+        decay: float = 0.6,
+    ) -> None:
         if size < 1:
             raise ValueError("gallery 至少保留 1 帧")
+        if mode not in ("min", "topk", "decay"):
+            raise ValueError(f"gallery mode 非法：{mode}")
+        if top_k < 1:
+            raise ValueError("top_k 至少为 1")
+        if not 0.0 < float(decay) <= 1.0:
+            raise ValueError(f"decay 必须在 (0,1]，得到 {decay}")
         self._buf: deque[np.ndarray] = deque(maxlen=size)
         self._size = size
+        self.mode = mode
+        self.top_k = int(top_k)
+        self.decay = float(decay)
 
     def __len__(self) -> int:
         return len(self._buf)
@@ -242,7 +273,12 @@ class ReIDGallery:
         self._buf.append(desc / np.linalg.norm(desc))
 
     def distance(self, descriptor: np.ndarray) -> float:
-        """当前描述子与库中最相似一帧的余弦距离；库为空返回 2（最不相似）。"""
+        """当前描述子与库的距离 ``[0,2]``；库为空返回 2（最不相似）。
+
+        三种口径共用同一套 ``1 − cos`` 相似度计算，只在"如何汇总多帧"上分叉：
+        ``min`` 取最小距离，``topk`` 取最小 ``top_k`` 个距离的均值，``decay``
+        以 ``decay**age`` 为权（age=0 为最新帧）做加权平均相似度后取反。
+        """
         if not self._buf:
             return 2.0
         desc = np.asarray(descriptor, dtype=np.float64).ravel()
@@ -250,7 +286,16 @@ class ReIDGallery:
         if norm < 1e-12:
             return 2.0
         desc = desc / norm
-        return float(min(1.0 - float(np.dot(desc, ref)) for ref in self._buf))
+        dists = np.array([1.0 - float(np.dot(desc, ref)) for ref in self._buf])
+        if self.mode == "min":
+            return float(np.min(dists))
+        if self.mode == "topk":
+            k = min(self.top_k, dists.size)
+            return float(np.mean(np.partition(dists, k - 1)[:k]))
+        # decay：_buf 按时间从旧到新排列，最新帧 age=0，权重最大
+        ages = np.arange(dists.size - 1, -1, -1, dtype=np.float64)
+        weights = np.power(self.decay, ages)
+        return float(1.0 - np.dot(weights, 1.0 - dists) / np.sum(weights))
 
     def as_array(self) -> np.ndarray:
         """库内容堆成 ``(K, D)``，便于调试与测试。"""
@@ -265,14 +310,16 @@ class ReIDGallery:
 def fuse_costs(
     app_cost: np.ndarray,
     motion_cost: np.ndarray,
-    lambd: float,
+    lambd: float | np.ndarray,
 ) -> np.ndarray:
     """外观/位置混合代价 ``C = λ·d_app + (1−λ)·d_motion``。
 
     Args:
         app_cost: ``(M, N)``，归一化到 ``[0,1]`` 的外观代价（余弦距离 / 2）。
         motion_cost: 同形状的归一化位置代价（马氏距离平方 / 门限，截断到 1）。
-        lambd: 外观权重，``0`` = 纯位置，``1`` = 纯外观。
+        lambd: 外观权重，``0`` = 纯位置，``1`` = 纯外观；也可以传
+            :func:`adaptive_lambd` 返回的逐对 ``(M, N)`` 权重矩阵，此时
+            ``C[i,j] = λ[i,j]·app[i,j] + (1−λ[i,j])·motion[i,j]``。
 
     Returns:
         ``(M, N)`` 混合代价。
@@ -290,10 +337,87 @@ def fuse_costs(
     m = np.asarray(motion_cost, dtype=np.float64)
     if a.shape != m.shape:
         raise ValueError(f"外观/位置代价形状不一致：{a.shape} vs {m.shape}")
+    w = np.asarray(lambd, dtype=np.float64)
+    if w.ndim > 0 and w.shape != a.shape:
+        raise ValueError(f"逐对 λ 形状 {w.shape} 与代价 {a.shape} 不一致")
+    if np.any(w < 0.0) or np.any(w > 1.0):
+        raise ValueError(f"λ 必须在 [0,1]，得到 {lambd}")
+    return w * a + (1.0 - w) * m
+
+
+def adaptive_lambd(
+    app_cost: np.ndarray,
+    motion_cost: np.ndarray,
+    lambd: float = 0.7,
+    appearance_threshold: float = 0.5,
+    adapt_strength: float = 0.6,
+    lambd_min: float = 0.0,
+    lambd_max: float = 1.0,
+) -> np.ndarray:
+    """按"证据质量"逐对计算外观权重 ``λ[i,j] ∈ [lambd_min, lambd_max]``。
+
+    常数 λ 的根本问题（见 ``demo_reid.py``）：减速遮挡重现帧里检测框大半是
+    灰色遮挡条、外观被污染（余弦距离≈1.0），此时应降 λ 让位置说话；而相向
+    交叉时外观全程干净、位置线索互换，此时应升 λ 让外观说话。两件事无法用
+    同一个常数兼顾。本函数只用**当前代价矩阵本身**判断两条线索的可信度，
+    不引入任何新依赖或场景标记：
+
+    1. **绝对外观质量**（抗污染）：对检测 ``j``，看它在所有候选轨迹中的最小
+       外观代价 ``app_min[j]``。若连最像的历史特征都远（``app_min`` 超过
+       ``appearance_threshold/2``），说明该检测的外观被遮挡/形变污染，
+       外观置信度 ``q_j = clip(1 − app_min / (appearance_threshold/2), 0, 1)``
+       趋近 0，把 λ 压向 ``lambd_min``。
+    2. **相对判别力**（选谁说话）：对检测 ``j``，比较各候选在外观与位置上的
+       优势 ``adv[i,j] = (max_k cost[k,j] − cost[i,j]) / (appearance_threshold/2)``
+       （截断到 ``[0,1]``）。外观拉开差距而位置分不开 → 升 λ；位置拉开差距
+       而外观分不开 → 降 λ。只有 1 个候选轨迹时优势为 0，退回基准 λ。
+
+    组合：``λ_raw = clip(lambd + adapt_strength·(adv_app − adv_mot), λ_min, λ_max)``，
+    再按质量调制 ``λ[i,j] = λ_min + (λ_raw − λ_min)·q_j``。结果逐对传出，
+    直接喂给 :func:`fuse_costs`。
+
+    Args:
+        app_cost: ``(M, N)`` 外观代价，归一化到 ``[0,1]``（余弦距离 / 2）。
+        motion_cost: 同形状位置代价，归一化到 ``[0,1]``。
+        lambd: 基准外观权重（证据都干净且无判别优势时的取值）。
+        appearance_threshold: 余弦距离接受阈值 ``[0,2]``，默认 0.5；
+            对应归一化代价阈值 ``c_thr = appearance_threshold / 2``。
+        adapt_strength: 相对判别力的调制强度，默认 0.6；0 表示只做质量调制。
+        lambd_min: 外观权重下限，默认 0（外观被污染时完全交给位置）。
+        lambd_max: 外观权重上限，默认 1（外观判别力压倒位置时纯外观）。
+
+    Returns:
+        ``(M, N)`` 逐对外观权重矩阵，取值 ``[lambd_min, lambd_max]``。
+
+    Raises:
+        ValueError: 形状不一致或参数越界。
+    """
+    a = np.asarray(app_cost, dtype=np.float64)
+    m = np.asarray(motion_cost, dtype=np.float64)
+    if a.shape != m.shape:
+        raise ValueError(f"外观/位置代价形状不一致：{a.shape} vs {m.shape}")
     if not 0.0 <= float(lambd) <= 1.0:
         raise ValueError(f"λ 必须在 [0,1]，得到 {lambd}")
-    w = float(lambd)
-    return w * a + (1.0 - w) * m
+    if not 0.0 < float(appearance_threshold) <= 2.0:
+        raise ValueError(f"appearance_threshold 必须在 (0,2]，得到 {appearance_threshold}")
+    if not 0.0 <= float(adapt_strength) <= 1.0:
+        raise ValueError(f"adapt_strength 必须在 [0,1]，得到 {adapt_strength}")
+    if not 0.0 <= float(lambd_min) <= float(lambd_max) <= 1.0:
+        raise ValueError("要求 0 <= lambd_min <= lambd_max <= 1")
+    c_thr = float(appearance_threshold) / 2.0
+    lo, hi = float(lambd_min), float(lambd_max)
+
+    # 绝对质量：每列（检测）对所有轨迹的最小外观代价越大，外观越不可信
+    app_min = np.min(a, axis=0, keepdims=True)
+    quality = np.clip(1.0 - app_min / c_thr, 0.0, 1.0)
+
+    # 相对判别优势：列内最大代价减去当前代价；单候选时自然为 0
+    adv_app = np.clip((np.max(a, axis=0, keepdims=True) - a) / c_thr, 0.0, 1.0)
+    adv_mot = np.clip((np.max(m, axis=0, keepdims=True) - m) / c_thr, 0.0, 1.0)
+    lam_raw = np.clip(
+        float(lambd) + float(adapt_strength) * (adv_app - adv_mot), lo, hi
+    )
+    return lo + (lam_raw - lo) * quality
 
 
 class HybridReIDTrack(SortTrack):
@@ -309,10 +433,16 @@ class HybridReIDTrack(SortTrack):
         gallery_size: int = 8,
         dt: float = 1.0,
         motion_model: str = "kf",
+        gallery_mode: str = "min",
+        gallery_top_k: int = 2,
+        gallery_decay: float = 0.6,
         **filter_kwargs,
     ) -> None:
         super().__init__(track_id, box, dt=dt, motion_model=motion_model, **filter_kwargs)
-        self.gallery = ReIDGallery(size=gallery_size)
+        self.gallery = ReIDGallery(
+            size=gallery_size, mode=gallery_mode,
+            top_k=gallery_top_k, decay=gallery_decay,
+        )
         self.gallery.update(descriptor)
 
     def update(
@@ -344,6 +474,14 @@ class HybridReIDTracker(SORTTracker):
         imm_omega: IMM 的 CT± 角速度幅值（仅 ``motion_model="imm"`` 生效）。
         imm_switch_prob: IMM 的模型切换概率（仅 ``motion_model="imm"`` 生效）。
         imm_freeze_on_miss: 连续缺检帧是否冻结 IMM 模型概率（见 :class:`SORTTracker`）。
+        adaptive: 是否按证据质量逐对计算 λ（见 :func:`adaptive_lambd`）；
+            默认 ``False`` 等价原版常数 λ，设 ``True`` 开启抗污染自适应融合。
+        adapt_strength: 相对判别力的调制强度（仅 ``adaptive=True`` 生效）。
+        lambd_min: 自适应 λ 下限（外观被污染时压到这里）。
+        lambd_max: 自适应 λ 上限（外观判别力压倒位置时升到这里）。
+        gallery_mode: 特征库检索口径 ``"min"`` / ``"topk"`` / ``"decay"``。
+        gallery_top_k: ``gallery_mode="topk"`` 时取最小的几帧求均值。
+        gallery_decay: ``gallery_mode="decay"`` 的帧龄衰减因子。
     """
 
     def __init__(
@@ -360,6 +498,13 @@ class HybridReIDTracker(SORTTracker):
         imm_omega: float = 0.6,
         imm_switch_prob: float = 0.05,
         imm_freeze_on_miss: bool = True,
+        adaptive: bool = False,
+        adapt_strength: float = 0.6,
+        lambd_min: float = 0.0,
+        lambd_max: float = 1.0,
+        gallery_mode: str = "min",
+        gallery_top_k: int = 2,
+        gallery_decay: float = 0.6,
     ) -> None:
         super().__init__(
             max_age=max_age, min_hits=min_hits, gate_chi2=gate_chi2, dt=dt,
@@ -373,6 +518,13 @@ class HybridReIDTracker(SORTTracker):
         self.extractor = extractor if extractor is not None else SpatialHistogramReID()
         self.appearance_threshold = float(appearance_threshold)
         self.gallery_size = int(gallery_size)
+        self.adaptive = bool(adaptive)
+        self.adapt_strength = float(adapt_strength)
+        self.lambd_min = float(lambd_min)
+        self.lambd_max = float(lambd_max)
+        self.gallery_mode = str(gallery_mode)
+        self.gallery_top_k = int(gallery_top_k)
+        self.gallery_decay = float(gallery_decay)
         self.tracks: list[HybridReIDTrack] = []
 
     def update(
@@ -457,7 +609,11 @@ class HybridReIDTracker(SORTTracker):
                     self._next_id, dets[d_idx],
                     descriptor=descs[d_idx] if has_desc else None,
                     gallery_size=self.gallery_size, dt=self.dt,
-                    motion_model=self.motion_model, **self._filter_kwargs,
+                    motion_model=self.motion_model,
+                    gallery_mode=self.gallery_mode,
+                    gallery_top_k=self.gallery_top_k,
+                    gallery_decay=self.gallery_decay,
+                    **self._filter_kwargs,
                 )
             )
             self._next_id += 1
@@ -496,7 +652,16 @@ class HybridReIDTracker(SORTTracker):
             # 位置：一次 gating_distance 批量算完所有检测，避免 N 次矩阵求逆
             d2 = trk.kf.gating_distance(dets[remaining])
             motion[a, :] = np.clip(d2 / self.gate_chi2, 0.0, 1.0)
-        return fuse_costs(app, motion, self.lambd)
+        if self.adaptive:
+            w = adaptive_lambd(
+                app, motion, lambd=self.lambd,
+                appearance_threshold=self.appearance_threshold,
+                adapt_strength=self.adapt_strength,
+                lambd_min=self.lambd_min, lambd_max=self.lambd_max,
+            )
+        else:
+            w = self.lambd
+        return fuse_costs(app, motion, w)
 
     def _match_with_cost(
         self,

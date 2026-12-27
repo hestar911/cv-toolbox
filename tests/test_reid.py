@@ -13,12 +13,13 @@ import unittest
 
 import numpy as np
 
-from projects.motion_detect import evaluate_tracking
+from projects.motion_detect import evaluate_tracking, make_slowdown_clip
 from projects.motion_detect.appearance import bhattacharyya, color_histogram
 from projects.motion_detect.reid import (
     HybridReIDTracker,
     ReIDGallery,
     SpatialHistogramReID,
+    adaptive_lambd,
     cosine_distance,
     cosine_distance_matrix,
     fuse_costs,
@@ -160,6 +161,27 @@ class TestReIDGallery(unittest.TestCase):
         with self.assertRaises(ValueError):
             ReIDGallery(size=0)
 
+    def test_topk_and_decay_against_polluted_frame(self) -> None:
+        """库中混入 1 帧异身份特征：min 被一票拉到 0，topk/decay 抗住。"""
+        a = np.array([1.0, 0.0])
+        b = np.array([0.0, 1.0])
+        for mode, kw in (("min", {}), ("topk", {"top_k": 2}), ("decay", {"decay": 0.6})):
+            gal = ReIDGallery(size=8, mode=mode, **kw)
+            for _ in range(7):
+                gal.update(a)         # 7 帧真身份
+            gal.update(b)             # 最后混入 1 帧污染特征
+            d = gal.distance(b)       # 查询污染目标的描述子
+            if mode == "min":
+                self.assertAlmostEqual(d, 0.0, places=12)
+            else:
+                self.assertGreater(d, 0.3, f"{mode} 应抵抗单帧污染，得到 {d}")
+        # 库为空/零向量仍返回 2；非法参数应抛错
+        self.assertEqual(ReIDGallery(mode="decay").distance(b), 2.0)
+        with self.assertRaises(ValueError):
+            ReIDGallery(mode="unknown")
+        with self.assertRaises(ValueError):
+            ReIDGallery(mode="decay", decay=0.0)
+
 
 class TestFuseCosts(unittest.TestCase):
     """λ 混合代价的边界与线性性。"""
@@ -185,6 +207,60 @@ class TestFuseCosts(unittest.TestCase):
             fuse_costs(self.app, self.motion, 1.5)
         with self.assertRaises(ValueError):
             fuse_costs(self.app, self.motion, -0.1)
+
+    def test_pairwise_lambda(self) -> None:
+        """逐对 λ 矩阵按元素融合，形状不符或越界抛错。"""
+        w = np.array([[0.0, 1.0], [0.25, 0.75]])
+        expected = w * self.app + (1.0 - w) * self.motion
+        np.testing.assert_allclose(fuse_costs(self.app, self.motion, w), expected)
+        with self.assertRaises(ValueError):
+            fuse_costs(self.app, self.motion, np.array([0.5, 0.5]))
+        with self.assertRaises(ValueError):
+            fuse_costs(self.app, self.motion, np.full((2, 2), 1.2))
+
+
+class TestAdaptiveLambda(unittest.TestCase):
+    """按证据质量逐对调权的数值性质。"""
+
+    def test_polluted_detection_drops_lambda(self) -> None:
+        """所有轨迹与检测的外观都远（污染帧）→ λ 压到下限，交给位置。"""
+        app = np.array([[0.55], [0.60]])   # 超过 appearance_threshold/2 = 0.25
+        mot = np.array([[0.02], [0.90]])
+        w = adaptive_lambd(app, mot, lambd=0.7)
+        np.testing.assert_allclose(w, np.zeros((2, 1)), atol=1e-12)
+        np.testing.assert_allclose(fuse_costs(app, mot, w), mot)
+
+    def test_clean_appearance_keeps_high_lambda(self) -> None:
+        """外观干净且对正确配对有判别优势时，λ 向上接近上限。"""
+        app = np.array([[0.02, 0.90], [0.90, 0.02]])
+        mot = np.array([[0.05, 0.05], [0.05, 0.05]])   # 位置无判别力
+        w = adaptive_lambd(app, mot, lambd=0.7, adapt_strength=0.6)
+        self.assertGreater(float(w[0, 0]), 0.9)
+        self.assertGreater(float(w[0, 0]) - float(w[0, 1]), 0.25)
+        cost = fuse_costs(app, mot, w)
+        # 正确配对的总代价明显低于互换配对
+        self.assertLess(cost[0, 0] + cost[1, 1], cost[0, 1] + cost[1, 0])
+
+    def test_motion_dominant_lowers_lambda(self) -> None:
+        """位置拉开差距、外观无判别力时 λ 下压，避免外观噪声干扰。"""
+        app = np.full((2, 2), 0.05)
+        mot = np.array([[0.02, 0.90], [0.90, 0.02]])
+        w = adaptive_lambd(app, mot, lambd=0.7, adapt_strength=0.6)
+        self.assertLess(float(w[0, 0]), 0.3)
+        self.assertGreater(float(w[0, 1]) - float(w[0, 0]), 0.2)
+
+    def test_bounds_and_invalid_params(self) -> None:
+        """单候选退化到 λ 下限（质量调制），非法参数抛错。"""
+        w = adaptive_lambd(np.array([[0.02]]), np.array([[0.1]]),
+                           lambd=0.7, lambd_min=0.2, lambd_max=0.8)
+        self.assertGreaterEqual(float(w[0, 0]), 0.2)
+        self.assertLessEqual(float(w[0, 0]), 0.8)
+        with self.assertRaises(ValueError):
+            adaptive_lambd(np.ones((1, 2)), np.ones((2, 2)), 0.5)
+        with self.assertRaises(ValueError):
+            adaptive_lambd(np.ones((1, 1)), np.ones((1, 1)), 1.5)
+        with self.assertRaises(ValueError):
+            adaptive_lambd(np.ones((1, 1)), np.ones((1, 1)), 0.5, lambd_min=0.8, lambd_max=0.2)
 
 
 class TestHybridReIDTracker(unittest.TestCase):
@@ -239,6 +315,39 @@ class TestHybridReIDTracker(unittest.TestCase):
         out2 = tracker.update(dets)
         self.assertEqual(len(out1), 2)
         self.assertEqual({o["id"] for o in out1}, {o["id"] for o in out2})
+
+    def test_adaptive_lambda_helps_polluted_reappearance(self) -> None:
+        """减速遮挡重现帧外观被污染：自适应 λ 的 IDSW 不高于常数 λ=0.7。"""
+        clip = make_slowdown_clip()
+        idsw = {}
+        for adaptive in (False, True):
+            tracker = HybridReIDTracker(
+                lambd=0.7, adaptive=adaptive, max_age=30, min_hits=1,
+                appearance_threshold=0.5,
+            )
+            outs = [
+                tracker.update(d, image=f)
+                for f, d in zip(clip["frames"], clip["detections"])
+            ]
+            idsw[adaptive] = evaluate_tracking(
+                clip["gt_boxes"], clip["gt_ids"], outs
+            )["idsw"]
+        self.assertLessEqual(idsw[True], idsw[False])
+        self.assertEqual(idsw[True], 0)
+
+    def test_gallery_modes_are_wired_into_tracker(self) -> None:
+        """三种 gallery 口径都能驱动跟踪，且轨迹特征库继承了配置。"""
+        dets = np.array([[10, 10, 50, 50], [100, 100, 140, 140]], dtype=np.float64)
+        img = np.zeros((100, 160, 3), dtype=np.float64)
+        img[10:50, 10:50] = (0.9, 0.1, 0.1)
+        img[10:50, 100:140] = (0.1, 0.6, 0.9)
+        for mode in ("min", "topk", "decay"):
+            tracker = HybridReIDTracker(
+                lambd=0.7, adaptive=True, gallery_mode=mode, max_age=10, min_hits=1
+            )
+            outs = tracker.update(dets, image=img)
+            self.assertEqual(len(outs), 2)
+            self.assertTrue(all(t.gallery.mode == mode for t in tracker.tracks))
 
 
 if __name__ == "__main__":

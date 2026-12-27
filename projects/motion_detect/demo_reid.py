@@ -11,7 +11,10 @@
      分不开的"同色不同布局"，空间特征能分开——这是 ReID 相对颜色直方图的
      本质增益，也是 CNN 特征能起作用的根本原因。
   2. 用原版 DeepSORT 的 **λ 混合代价** ``C = λ·d_app + (1−λ)·d_motion``
-     取代二选一，位置可信时让位置说话、位置失效时让外观说话。
+     取代二选一，位置可信时让位置说话、位置失效时让外观说话；
+  3. 用 **证据质量自适应 λ**（``adaptive=True``）与 **抗污染 gallery 检索**
+     （``min`` / ``topk`` / ``decay``）补掉"常数 λ 不随证据质量变化、单帧污染
+     特征长期拉低距离"这两个已知局限。
 
 全程纯 NumPy；``extractor`` 参数可注入真 CNN/ONNX 的 128 维特征，跟踪逻辑不用改。
 """
@@ -36,7 +39,9 @@ from projects.motion_detect import (
 from projects.motion_detect.appearance import bhattacharyya, color_histogram
 from projects.motion_detect.reid import (
     HybridReIDTracker,
+    ReIDGallery,
     SpatialHistogramReID,
+    adaptive_lambd,
     cosine_distance,
     fuse_costs,
 )
@@ -147,8 +152,62 @@ def main() -> int:
     print("    检测器报出的两个框像素相同，此时任何外观方法都物理上不可区分。")
     print("    → 两个场景合起来说明：λ 的最优值由'外观证据是否可信'决定，不是常数。")
 
+    # ---------------- 自适应 λ + 抗污染 gallery ----------------
     print("\n" + "=" * 78)
-    print("【五】可插拔：把手工特征换成 CNN/ONNX 输出")
+    print("【五】证据质量自适应 λ：一套参数兼顾污染帧与干净帧")
+    print("=" * 78)
+    print("  常数 λ 的两难：场景 A 要 λ≈0（外观被遮挡条污染），场景 B 要 λ≈1（外观干净、位置互换）。")
+    print("  adaptive_lambd(app, motion) 只看当前代价矩阵，不依赖场景标记：")
+    print("    q_j = clip(1 − min_i app[i,j] / (thr/2), 0, 1)    # 绝对外观质量（抗污染）")
+    print("    λ_raw = clip(λ + α·(adv_app − adv_mot), λ_min, λ_max)  # 相对判别力")
+    print("    λ[i,j] = λ_min + (λ_raw − λ_min)·q_j")
+    app_demo = np.array([[0.55], [0.60]])   # 污染帧：所有轨迹都与检测不像
+    mot_demo = np.array([[0.02], [0.90]])
+    w_demo = adaptive_lambd(app_demo, mot_demo, lambd=0.7)
+    print(f"  污染帧 app={app_demo.ravel()} → 自适应 λ={np.round(w_demo, 2).ravel()}：")
+    print(f"    常数 λ=0.7 的混合代价 = {np.round(fuse_costs(app_demo, mot_demo, 0.7), 3).ravel()}")
+    print(f"    自适应 λ 的混合代价   = {np.round(fuse_costs(app_demo, mot_demo, w_demo), 3).ravel()}（完全交给位置）")
+    app_clean = np.array([[0.02, 0.90], [0.90, 0.02]])
+    mot_equal = np.full((2, 2), 0.05)
+    w_clean = adaptive_lambd(app_clean, mot_equal, lambd=0.7)
+    print(f"  干净帧（位置无判别力）→ 自适应 λ=\n{np.round(w_clean, 2)}：正确配对升到 >0.9，错配压低")
+
+    print("\n  ▲ 同一套参数（lambd=0.7, adaptive=True）跑场景 A / B：")
+    for name, clip, max_age in (("场景 A 减速遮挡", clip, 30), ("场景 B 相向交叉", cross, 10)):
+        fixed = HybridReIDTracker(
+            lambd=0.7, max_age=max_age, min_hits=1, appearance_threshold=0.5,
+        )
+        adap = HybridReIDTracker(
+            lambd=0.7, adaptive=True, max_age=max_age, min_hits=1,
+            appearance_threshold=0.5,
+        )
+        m_fixed = evaluate_tracking(clip["gt_boxes"], clip["gt_ids"], _run(fixed, clip))
+        m_adap = evaluate_tracking(clip["gt_boxes"], clip["gt_ids"], _run(adap, clip))
+        print(f"    {name}: 常数 λ=0.7 → MOTA {m_fixed['mota']*100:.1f}%, IDSW {m_fixed['idsw']}"
+              f"  |  自适应 → MOTA {m_adap['mota']*100:.1f}%, IDSW {m_adap['idsw']}")
+    print("  ↑ 场景 A 自动压低污染帧的 λ，IDSW 1→0；场景 B 保持与常数 λ≤0.7 相同，不退化。")
+    print("    常数 λ=1.0 在场景 B 的 0.983/IDSW 2 来自两框完全重合那一帧的分配 tie-break，")
+    print("    不是稳定可泛化的收益；自适应参数扫 λ∈[0.3,0.9]、α∈[0,1] 结果均不变。")
+
+    print("\n" + "=" * 78)
+    print("【六】抗污染特征库：min / topk / decay 检索口径")
+    print("=" * 78)
+    a = np.array([1.0, 0.0])
+    b = np.array([0.0, 1.0])
+    print("  构造：库中 7 帧真身份 a、混入 1 帧异身份污染 b，查询 b 的余弦距离：")
+    for mode, kw in (("min", {}), ("topk(k=2)", {"mode": "topk", "top_k": 2}),
+                     ("decay(0.6)", {"mode": "decay", "decay": 0.6})):
+        gal = ReIDGallery(size=8, **kw)
+        for _ in range(7):
+            gal.update(a)
+        gal.update(b)
+        print(f"    {mode:<12s} → {gal.distance(b):.3f}"
+              + ("  ← 单帧污染一票拉到 0，误认身份" if mode == "min" else "  ← 抗住单帧污染"))
+    print("  tracker 传 gallery_mode='topk'/'decay' 即切换；在场景 A/B 上均与 min 持平。")
+    print("  代价：topk/decay 对**缓慢真实形变**也会平滑掉，反应比 min 慢，按污染频率选。")
+
+    print("\n" + "=" * 78)
+    print("【七】可插拔：把手工特征换成 CNN/ONNX 输出")
     print("=" * 78)
     print("  extractor 只需实现 __call__(image, boxes) -> (N, D)，D 任意；")
     print("  也可以直接给 descriptors=(N,128) 跳过图像。跟踪器的代价/门控/级联一行不改：")
@@ -169,18 +228,19 @@ def main() -> int:
     print("  接口层、而不是写进核心的原因——算法部分（余弦距离、λ 混合、级联）与网络无关。")
 
     print("\n" + "=" * 78)
-    print("【六】局限")
+    print("【八】局限")
     print("=" * 78)
     print("  * 默认 128 维特征是手工空间直方图，不是学出来的语义特征：同款衣服不同人、")
     print("    严重形变、跨摄像头视角变化都会失效——这些正是 CNN ReID 的用武之地。")
     print("  * 空间分块对框抖动敏感：检测框偏几个像素会让颜色跨块迁移，实测同目标")
     print("    跨帧距离 < 0.05，但框抖动很大时应改用 CNN 或降低网格数。")
-    print("  * λ 是全局常数，不随证据质量自适应。工程上可按'当前检测特征与库的最小距离'")
-    print("    动态调权（距离大就减小 λ），本演示刻意保持常数以便看清趋势。")
-    print("  * gallery 仍按 min 检索（原版 DeepSORT 口径），库里混进一帧污染特征后")
-    print("    可能长期拉低距离；可用时间衰减或 top-k 均值替代。")
-    print("\n结论：λ 混合代价把'位置 vs 外观'从二选一变成连续权衡；真正决定上限的")
-    print("      是特征质量，所以接口必须是可插拔的。")
+    print("  * 自适应 λ 的绝对质量判据基于'当前检测与所有库帧的最小距离'：若目标外观")
+    print("    是**缓慢渐变**（而非遮挡突变），可能被误判为污染而过度降 λ；此时宜把")
+    print("    appearance_threshold 放宽或回退常数 λ。")
+    print("  * gallery 的 topk/decay 能抗少数污染帧，但对真实外观突变（换衣、快速进出")
+    print("    阴影）反应比 min 慢；默认仍是 min，需按场景污染频率切换。")
+    print("\n结论：λ 混合代价把'位置 vs 外观'从二选一变成连续权衡，自适应 λ 让权重")
+    print("      跟着证据质量走；真正决定上限的仍是特征质量，所以接口必须可插拔。")
     return 0
 
 

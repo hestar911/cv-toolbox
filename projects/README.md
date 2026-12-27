@@ -11,7 +11,7 @@
 | [`motion_detect`](motion_detect/) | 固定机位视频里的运动目标检测与跨帧关联 | 时间中位数背景建模、背景差分、闭运算、IoU + 匈牙利跟踪 | 背景建模误差 0.70 灰度级，2 个目标各得 1 条稳定轨迹 |
 | [`motion_detect/demo_sort`](motion_detect/demo_sort.py) | 遮挡导致检测中断，跟踪 ID 跳变 | 8 维卡尔曼预测、两阶段匹配、马氏距离门控 | 遮挡 5 帧后 **IDSW 1→0**、Frag 1→0 |
 | [`motion_detect/demo_deepsort`](motion_detect/demo_deepsort.py) | 目标遮挡期间**减速**，位置线索（旧框与卡尔曼）同时失效 | HSV(H,S) 直方图、Bhattacharyya 距离、多帧特征库、逐级（级联）匹配 | 遮挡 24 帧后 **IDSW 1→0**（IoU 与 SORT 均为 1） |
-| [`motion_detect/demo_reid`](motion_detect/demo_reid.py) | 同色不同布局目标分不开；相向交叉时纯位置关联把 ID 对调 | 128 维空间直方图（4×4 块 × H/S 各 4 bin，L2 归一化）、余弦距离、``C = λ·d_app + (1−λ)·d_motion``、可插拔 CNN 接口 | 同色不同布局：全局 HSV **0.0** vs 空间特征 **1.0**；交叉场景 λ=1 的 IDSW **4→2**；减速遮挡场景 λ=0 反而 0（λ=1 为 1），说明 λ 不是越大越好 |
+| [`motion_detect/demo_reid`](motion_detect/demo_reid.py) | 同色不同布局目标分不开；相向交叉时纯位置关联把 ID 对调；遮挡重现帧外观被污染时常数 λ 两难 | 128 维空间直方图（4×4 块 × H/S 各 4 bin，L2 归一化）、余弦距离、``C = λ·d_app + (1−λ)·d_motion``、证据质量自适应 λ（``adaptive_lambd``）、抗污染 gallery（``min``/``topk``/``decay``）、可插拔 CNN 接口 | 同色不同布局：全局 HSV **0.0** vs 空间特征 **1.0**；交叉场景 λ=1 的 IDSW **4→2**；减速遮挡场景常数 λ=0.7 的 IDSW **1**，自适应 λ 一套参数降到 **0**（MOTA 84.4→85.0%）且交叉场景不退化；单帧污染入库时 min 距离 **0.0** vs topk/decay **0.500/0.593** |
 | [`motion_detect/demo_imm_tracking`](motion_detect/demo_imm_tracking.py) | 目标频繁机动（直走↔左/右转）且伴随短/长遮挡，CV 卡尔曼外推失准反复断轨 | 9 维框级 IMM（CV + CT+ + CT−，``motion_model="imm"`` 可插拔进 SORT/DeepSORT/HybridReID）、尺度自适应噪声、三模型最小马氏门控、无观测模式持久化（``imm_freeze_on_miss``） | 短遮挡：SORT IDSW **6→0**、MOTA **0.890→0.950**、中心 RMSE **2.19→0.95 px**；DeepSORT/HybridReID 换 IMM 后 MOTA 均 **0.950**。15 帧长遮挡消融：KF **0.800/IDSW 5** → 标准交互 IMM **0.840/1** → 冻结概率 **0.850/0** |
 | [`camera_calib`](camera_calib/) | 内参与镜头畸变未知，像素坐标不能当物理量用；广角镜头还有切向畸变与 k3 | Shi-Tomasi 角点、X 角点极性校验、亚像素精化、归一化 DLT、张正友内参、LM 重投影优化、**5 参数 Brown–Conrady（k1,k2,p1,p2,k3）** + 牛顿法逆向映射去畸变 | 角点 0.15 px；内参 fx 0.08% / fy 0.06%；RMS 0.165 px；去畸变 PSNR 21.5→33.4 dB；广角 5 参数（四角偏移 61 px）：**5 个系数全对、RMS 4.6e-14**，仅径向留 0.067 px / 角点偏差最大 0.50 px，PSNR **17.8→33.3 dB** |
 | [`pose_estimate`](pose_estimate/) | 两视图相对位姿、相机绝对位姿、相机与机械臂的外参 | 归一化 8 点法 F、Sampson 距离、自适应 RANSAC、E 流形投影与 4 组分解 + cheirality、DLT 三角化、6 点 DLT PnP + LM、立体矫正、AX=XB 闭式解 | 单目位姿 0.17°/0.13°（0.5 px 噪声）；PnP 0.31°→0.04°（LM）；双目行坐标差 1.7e-13 px；手眼 0.25°/1.6 mm |
@@ -27,7 +27,7 @@ python projects/doc_scan/demo.py
 python projects/motion_detect/demo.py
 python projects/motion_detect/demo_sort.py
 python projects/motion_detect/demo_deepsort.py
-python projects/motion_detect/demo_reid.py
+python projects/motion_detect/demo_reid.py   # 自适应 λ + 抗污染 gallery + 可插拔 CNN 接口
 python projects/motion_detect/demo_imm_tracking.py
 python projects/camera_calib/demo.py
 python projects/pose_estimate/demo.py

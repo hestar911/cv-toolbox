@@ -51,7 +51,7 @@
 | **模板匹配** | `vision.matching` | NCC 响应图（FFT / 直接卷积双路径）、多尺度、峰值抑制 |
 | 目标检测后处理 | `vision.detection` | IoU 矩阵、NMS、Soft-NMS |
 | 检测评测 | `vision.detection` | AP / mAP（COCO 风格 all-point 插值） |
-| 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）+ 128 维 ReID 可插拔特征与 λ 加权混合代价 + 框级 IMM 预测步（CV + CT±，可插拔到三种跟踪器）** |
+| 多目标跟踪 | `vision.tracking` + `projects/motion_detect` | 匈牙利匹配、IoU Tracker、**卡尔曼滤波 + 完整 SORT + 外观级联（DeepSORT）+ 128 维 ReID 可插拔特征与证据质量自适应 λ 混合代价 + 抗污染特征库（min/topk/decay）+ 框级 IMM 预测步（CV + CT±，可插拔到三种跟踪器）** |
 | 跟踪评测 | `projects/motion_detect` | MOTA / IDSW / Frag / MT / ML |
 | 非线性状态估计 | `vision.estimation` | **EKF**（解析 Jacobian + Joseph 协方差）、**UKF**（无迹变换 + 缩放 sigma 点）、**IMM 交互多模型**（CV + CT± 并行滤波 + 马尔可夫切换 + 似然加权混合）、CTRV/CV/CT 运动模型（含 ω→0 极限）、笛卡尔/极坐标观测 |
 | 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM / **MS-SSIM**（5 级多尺度 l/c/s 分解，Wang 2003 权重；超分、去噪评测） |
@@ -130,7 +130,7 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 | [`motion_detect`](projects/motion_detect/) | 固定机位视频的运动目标检测与跨帧关联 | 背景误差 0.70 灰度级，**2 目标 2 轨迹无跳变** | 滑动平均背景（鬼影，虚警 3.2）、帧差法 |
 | [`motion_detect/demo_sort`](projects/motion_detect/demo_sort.py) | 遮挡导致检测中断时，跟踪 ID 跳变 | 遮挡 5 帧后 **IDSW 1→0、Frag 1→0** | 纯 IoU 关联（无卡尔曼预测） |
 | [`motion_detect/demo_deepsort`](projects/motion_detect/demo_deepsort.py) | 目标在遮挡期间**减速**，位置线索完全失效 | 遮挡 24 帧后 **IDSW 1→0**（IoU 与 SORT 各断 1 次） | 纯 IoU 关联、SORT（无外观特征） |
-| [`motion_detect/demo_reid`](projects/motion_detect/demo_reid.py) | 同色不同布局的目标、以及相向交叉时位置线索互换 | 128 维空间特征把同色目标距离 **0.0→1.0**；交叉场景 λ=1 的 IDSW **4→2**，λ 不是越大越好 | 48 维全局 HSV（分不开同色布局）、λ=0 纯位置 |
+| [`motion_detect/demo_reid`](projects/motion_detect/demo_reid.py) | 同色不同布局的目标、相向交叉时位置线索互换、遮挡重现帧外观被污染 | 128 维空间特征把同色目标距离 **0.0→1.0**；交叉场景 λ=1 的 IDSW **4→2**；**自适应 λ 一套参数把减速遮挡场景 IDSW 1→0、MOTA 84.4→85.0% 且不拖累交叉场景**；抗污染 gallery 让单帧污染距离 **0.0→0.5/0.59** | 48 维全局 HSV（分不开同色布局）、常数 λ=0 纯位置、min 检索 |
 | [`camera_calib`](projects/camera_calib/) | 相机内参与镜头畸变未知，像素不能当尺子用；广角镜头还有切向畸变与高阶径向项 | 角点 **0.15 px**，内参误差 **fx 0.08% / fy 0.06%**，重投影 RMS **0.165 px**，去畸变 PSNR **21.5→33.4 dB**；广角 5 参数（精确角点，四角偏移 61 px）：**5 个系数全对，RMS 4.6e-14**，仅径向留 0.067 px，理想图 PSNR **17.8→33.3 dB / SSIM 0.866→0.991** | 线性张正友（RMS 0.47 px）、假设无畸变（RMS 0.44 px）、广角只解 k1,k2（残留系统性角点偏差最大 0.50 px）、0.3 px 噪声下 full 的 k3 从 -0.02 跑到 +0.90 |
 | [`pose_estimate`](projects/pose_estimate/) | 两视图相对位姿、已知三维点的绝对位姿、相机与机械臂的外参 | 位姿旋转误差 **0.03°**（0.5 px 噪声）、三角化 PSNR 级精度、双目矫正行坐标差 **1.7e-13 px**、手眼 **0.25°/1.6 mm** | 未归一化 8 点法（2 px 噪声下旋转差 4.6 倍）、纯 DLT（噪声下差一个量级）、无 RANSAC（30% 外点直接崩） |
 | [`minimal_solver`](projects/minimal_solver/) | 误匹配多时把 RANSAC 采样点数从 8/6 压到 5/4/3；内点够多时换 EPnP 用全部点平均噪声；非共点射线（多相机 rig）怎么用 3 点定位姿；有重力先验时怎么用 **2 点**定位姿；两台 rig 之间没有共同光心时怎么用 **6 对射线**求相对位姿 | 5 点法 E 误差 **2.6e-14**、P3P 旋转误差 **6.8e-08°**、EPnP 无噪声 **1e-11°**；**外点 70% 时 8 点法崩（113°）、5 点法仍 0.19°；外点 70% 时 6 点 DLT 崩（162°）、P3P 仍 0.000°**；EPnP 1 px 噪声下 **4 点 0.64° → 200 点 0.039°**；gP3P 3 条非共点射线无噪声旋转误差 **2.9e-13°**，RANSAC 外点 60% 仍 **0.13°**；已知轴 P2P 无噪声候选 **1e-11°**、P3P 4 解按先验筛后只剩真解（先验角 8e-12° vs 32–60°）、RANSAC 外点 70% **0.06° / 28 ms**（P3P 0.24° / 124 ms）；广义相对位姿 6 点无噪声 **~1e-12°**，精确 180° 可解，单次 ~40–60 ms | 8 点法 / 6 点 DLT（采样成本 w⁸ / w⁶）；EPnP 的外点 ≥70% 档不如 P3P；把非共点射线当中心相机（垂距 0.55 vs 1e-16）；把先验当硬约束、先验偏 2° 时位姿也偏 2.0°（P3P 仍 0.19°） |
@@ -142,7 +142,7 @@ python projects/doc_scan/demo.py           # 单应变换 + 直线拟合求交
 python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
 python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹配
 python projects/motion_detect/demo_deepsort.py # 外观级联（HSV 直方图）+ DeepSORT
-python projects/motion_detect/demo_reid.py     # 128 维 ReID + λ 加权混合代价 + 可插拔 CNN 接口
+python projects/motion_detect/demo_reid.py     # 128 维 ReID + 自适应 λ + 抗污染 gallery + 可插拔 CNN 接口
 python projects/motion_detect/demo_imm_tracking.py # 框级 IMM 接入 SORT/DeepSORT/ReID（机动+遮挡对比）
 python examples/demo_metrics.py                # PSNR / SSIM / MS-SSIM 对高频噪声、低频块交换、模糊的排序差异
 python examples/demo_filtering.py              # 线性 KF / EKF / UKF / IMM 对比 + 极坐标奇点 + 机动切换
@@ -187,7 +187,7 @@ cv-toolbox/
 │   │   ├── imm_box.py        9 维框级 IMM（CV + CT±）+ 滤波器工厂，可插拔预测步
 │   │   ├── sort_tracker.py   SORT：预测 + 两阶段匹配 + 马氏门控
 │   │   ├── appearance.py     48 维全局 HSV 直方图 + Bhattacharyya + 特征库
-│   │   ├── reid.py           128 维可插拔 ReID + 余弦距离 + λ 加权混合代价
+│   │   ├── reid.py           128 维可插拔 ReID + 余弦距离 + 自适应 λ + min/topk/decay 特征库
 │   │   ├── deepsort.py       外观级联 + IoU 兜底（二选一）
 │   │   ├── demo_imm_tracking.py  框级 IMM 接入三种跟踪器的机动/遮挡实测对比
 │   │   └── track_metrics.py  MOTA / IDSW / MT / ML / Frag
@@ -203,7 +203,7 @@ cv-toolbox/
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 424 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF/IMM 状态估计、框级 IMM / 无观测模式持久化与跟踪器集成、标定精度、几何解析解、SfM 断言、ReID 特征与 λ 混合代价）
+├── tests/                # 432 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF/IMM 状态估计、框级 IMM / 无观测模式持久化与跟踪器集成、标定精度、几何解析解、SfM 断言、ReID 特征与自适应 λ / 抗污染 gallery）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -761,7 +761,7 @@ RANSAC；单次 ~40–60 ms 让 6 点采样 RANSAC 成本很高，实际更常�
 | `sort_tracker.SORTTracker` | 预测 → 两阶段匹配 → 生命周期管理 | 已确认轨迹先匹配；**马氏距离门控**挡掉"位置离谱但 IoU 尚可"的配对 |
 | `track_metrics` | MOTA / IDSW / MT / ML / Frag | 逐帧 IoU 匹配后按 GT 身份累计 ID 跳变 |
 | `appearance` / `reid` | 外观描述子：48 维全局 HSV 与 128 维空间直方图 | 后者 ``4×4`` 块 × H/S 各 4 bin，L2 归一化；前者分不开的同色不同布局，后者距离达 1.0 |
-| `deepsort` / `reid.HybridReIDTracker` | 关联：外观级联二选一 vs λ 混合代价 | ``C = λ·d_app + (1−λ)·d_motion``，外观=余弦距离/2、位置=马氏距离²/门限（截断到 1），可插拔 ``extractor`` 接受 CNN/ONNX 的 128 维输出 |
+| `deepsort` / `reid.HybridReIDTracker` | 关联：外观级联二选一 vs λ 混合代价 | ``C = λ·d_app + (1−λ)·d_motion``，外观=余弦距离/2、位置=马氏距离²/门限（截断到 1）；``adaptive=True`` 时按外观质量与相对判别力逐对算 ``λ[i,j]``；``gallery_mode="min"\|"topk"\|"decay"`` 抗单帧污染；可插拔 ``extractor`` 接受 CNN/ONNX 的 128 维输出 |
 
 ### 指标 `vision.metrics`
 
@@ -869,6 +869,18 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
 标准交互 IMM（``imm_freeze_on_miss=False``）**0.840 / IDSW 1**，无观测冻结概率
 **0.850 / IDSW 0**，说明冻结策略把长遮挡下的残余 ID 切换也消掉了。
 
+**证据质量自适应 λ**（`projects/motion_detect/demo_reid.py`）：常数 λ 的两难是减速遮挡
+重现帧外观被灰色遮挡条污染（要 λ≈0）、相向交叉时位置线索互换（要 λ≈1）。
+`reid.adaptive_lambd` 只用当前代价矩阵算逐对权重：先按列最小外观代价
+``q_j = clip(1 − min_i app[i,j] / (thr/2), 0, 1)`` 判污染，再用外观/位置的相对
+判别优势 ``λ_raw = clip(λ + α·(adv_app − adv_mot), λ_min, λ_max)`` 调权，最后
+``λ[i,j] = λ_min + (λ_raw − λ_min)·q_j``。同一套 ``lambd=0.7, adaptive=True``
+下：减速遮挡场景由常数 λ=0.7 的 **0.844 / IDSW 1** 升到 **0.850 / IDSW 0**
+（等于手工最优 λ≤0.3），交叉场景保持 **0.967 / IDSW 4** 不退化；扫
+``λ∈[0.3,0.9]``、``α∈[0,1]`` 结果均不变，无需按场景标定。另提供
+``gallery_mode="topk"|"decay"``：7 帧真特征混入 1 帧污染特征时，``min`` 检索
+距离被一票拉到 **0.0**，``topk(k=2)`` / ``decay(0.6)`` 分别为 **0.500 / 0.593**。
+
 ## 设计取舍与已知局限
 
 主动写清楚边界，比包装成"完美方案"更靠谱：
@@ -907,8 +919,11 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
   布局分不开）；`reid.py` 把它扩到 128 维空间直方图并做了 λ 加权混合代价，但
   **默认特征仍是手工的，不是 CNN ReID**——同款衣服不同人、严重形变、跨摄像头
   视角变化都会失效。CNN 只留在 `extractor` 接口层（可注入 ONNX/PyTorch 的 128 维
-  输出），核心算法保持零依赖；λ 是全局常数，不随证据质量自适应，实测减速遮挡
-  场景里 λ=0 反而优于 λ=1（重现帧外观被灰色遮挡条污染），交叉场景里 λ=1 才占优。
+  输出），核心算法保持零依赖；常数 λ 的局限已由 ``adaptive=True``
+  （:func:`reid.adaptive_lambd`，按外观质量与相对判别力逐对调权）和
+  ``gallery_mode="topk"|"decay"``（抗单帧污染入库）补上，但自适应质量判据
+  假设外观是**突变**而非缓慢渐变，且 topk/decay 对真实外观突变的反应比 min 慢，
+  仍须按场景在质量阈值与检索口径间权衡。
 - **单目尺度不可观**：从 `E` 恢复的 `t` 只有方向（单位向量），平移的真实长度必须靠
   已知基线或外部测距给出。三角化与 PnP 的尺度则依赖 `K` 的准确度。
 - **最小配置求解器的边界**：广义相机绝对位姿有 `gp3p`（3 条非共点射线、最多 8 组解）
@@ -967,6 +982,7 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
 - [x] IMM 交互多模型滤波（CV + CT± 并行滤波 + 马尔可夫切换 + 似然加权混合）
 - [x] 框级 IMM 预测步接入 SORT / DeepSORT / HybridReID（``motion_model="imm"``，关联层零改动）
 - [x] 无观测模式持久化（``predict_no_observation`` + ``imm_freeze_on_miss``，扛长遮挡）
+- [x] 证据质量自适应 λ（``adaptive_lambd`` 逐对调权）+ 抗污染特征库（``min`` / ``topk`` / ``decay``）
 
 ## 参考
 
