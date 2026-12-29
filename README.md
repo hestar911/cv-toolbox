@@ -67,7 +67,7 @@ git clone https://github.com/hestar911/cv-toolbox.git
 cd cv-toolbox
 pip install numpy        # 唯一必需的依赖
 
-# 跑测试（407 个用例）
+# 跑测试（441 个用例）
 python -m unittest discover -s tests -t .
 # 或：pytest tests -q
 # CI 用 scripts/run_tests.py：失败时把用例名写成 check-run 注解，便于定位
@@ -113,9 +113,29 @@ Pd–Fa 曲线（5 个工作点 × 3 个数据集），而不是挑一个"最优
   让 Pd 涨 24 个点；IRSTD-1k 目标跨度 1~1065 px，必须用多尺度，Fa 因此降 75%；
 - **这是形态学方法相对深度学习的结构性劣势**——尺寸这个超参只能靠人对着验证集调。
 
+同一套后处理下，另复现了两种经典局部对比度算子（LCM / Chen 2014，MPCM / Wei 2016，
+见 [`local_contrast_results.md`](projects/ir_small_target/results/local_contrast_results.md)）：
+
+| 数据集 | 方法（统一超参） | Pd(%) | Fa(每图) | IoU(%) | nIoU(%) |
+|---|---|---|---|---|---|
+| NUAA-SIRST | 顶帽 `size=11,k=8` / **MPCM `k=8`** / LCM `k=3` | **98.49** / 95.32 / 90.78 | **0.50** / 0.58 / 65.41 | **53.56** / 41.83 / 3.09 | **54.83** / 50.28 / 12.08 |
+| IRSTD-1k | 顶帽 `size=11,k=8` / **MPCM `k=8`** / LCM `k=3` | 84.85 / **89.56** / 80.47 | **13.21** / 14.71 / 149.43 | 6.83 / **10.79** / 0.51 | 15.37 / **18.98** / 6.36 |
+| NUDT-SIRST | 顶帽 `size=11,k=8` / **MPCM `k=8`** / LCM `k=3` | 66.67 / **79.68** / 75.13 | **1.83** / 6.64 / 50.57 | **17.18** / 9.40 / 1.42 | **26.23** / 16.01 / 10.79 |
+
+- MPCM 用 8 邻域相对方向差值乘积压单向背景边缘、亮/暗目标均可响应，统一 `k=8`
+  在 IRSTD-1k 与 NUDT 上 Pd 分别 **+4.71 / +13.01 点**，但 Fa 上升、NUDT 的 IoU 下降；
+  按数据集把 `k` 调到 20 / 3 后，IRSTD-1k 综合超过顶帽适配基线（Pd 79.46 / Fa 3.31 /
+  IoU 20.88），NUDT 则因 Fa 24.98/图而明显不如顶帽——**阈值与尺度必须联合调**。
+- LCM 的纯比值口径 `L0²/max_i m_i` 在非均匀背景上基线高，真实数据里要么虚警
+  **50~149 个/图**（`k=3`），要么 Pd 跌到 **28~41%**（调高 k 压虚警），没有可用工作点；
+  合成云杂波上 MPCM SCRG 28.69 dB 看似压倒顶帽 6.42 dB，真实排序却更复杂，说明
+  **合成场景只能验证物理性质，不能给真实方法排序**。
+
 ```bash
 # 复现（需要 numpy + pillow，数据集路径用 --data-root 指定）
 python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted --baseline
+python -m projects.ir_small_target.dataset_eval --method mpcm --k 8 --dataset all
+python -m projects.ir_small_target.dataset_eval --method lcm  --k 3 --dataset all
 ```
 
 ## 八个完整项目 `projects/`
@@ -138,6 +158,7 @@ python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted -
 
 ```bash
 python projects/ir_small_target/demo.py    # 顶帽 + CFAR 阈值
+python projects/ir_small_target/demo_local_contrast.py  # LCM / MPCM 局部对比度 + SCRG
 python projects/doc_scan/demo.py           # 单应变换 + 直线拟合求交
 python projects/motion_detect/demo.py      # 背景建模 + IoU 跟踪
 python projects/motion_detect/demo_sort.py # 卡尔曼预测 + SORT 两阶段匹配
@@ -178,9 +199,12 @@ cv-toolbox/
 │   ├── graphs/           # Dijkstra、拓扑排序
 │   └── dp/               # 动态规划题解
 ├── projects/             # ★ 八个端到端项目（详见 projects/README.md）
-│   ├── ir_small_target/    红外小目标检测：顶帽 + CFAR 阈值
+│   ├── ir_small_target/    红外小目标检测：顶帽 + CFAR、LCM / MPCM 局部对比度
+│   │   ├── detector.py       单/多尺度顶帽、CFAR 阈值、Pd/Fa 评测
+│   │   ├── patch_contrast.py  LCM（Chen 2014）/ MPCM（Wei 2016）显著图 + SCRG
 │   │   ├── dataset_eval.py   真实数据集评测（NUAA / IRSTD-1k / NUDT）
-│   │   └── results/          实测结果与 Pd–Fa 曲线
+│   │   ├── demo_local_contrast.py  亮暗目标、阶跃边缘、SCRG 对照演示
+│   │   └── results/          实测结果、Pd–Fa 曲线与局部对比度对照
 │   ├── doc_scan/           文档透视矫正：单应变换 + 直线拟合
 │   ├── motion_detect/      运动目标检测：背景建模 + IoU / SORT / DeepSORT / ReID 跟踪
 │   │   ├── kalman.py         8 维线性卡尔曼（常量速度模型）
@@ -203,7 +227,7 @@ cv-toolbox/
 │   └── sfm/                增量式 SfM：5 点法初始化 + P3P 注册 + 联合 BA
 │       ├── scene.py          带真值的环绕场景 / 缺失观测 / 粗差注入
 │       └── demo.py           五节演示（收敛 / 加不加 BA / 噪声与相机数 / 缺失 / Huber）
-├── tests/                # 432 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF/IMM 状态估计、框级 IMM / 无观测模式持久化与跟踪器集成、标定精度、几何解析解、SfM 断言、ReID 特征与自适应 λ / 抗污染 gallery）
+├── tests/                # 441 个单元测试（含指标/MS-SSIM、卡尔曼性质、EKF/UKF/IMM 状态估计、框级 IMM / 无观测模式持久化与跟踪器集成、LCM/MPCM 局部对比度、标定精度、几何解析解、SfM 断言、ReID 特征与自适应 λ / 抗污染 gallery）
 ├── scripts/
 │   └── run_tests.py         CI 用测试入口：失败时把用例名写成 check-run 注解
 ├── examples/
@@ -892,6 +916,9 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
   "输出矩形框 vs 输出像素掩码"的口径差异，**不可直接横向比较**（详见 RESULTS.md 第 6 节）。
 - **传统算子的超参必须按场景标定**：顶帽结构元尺寸与阈值系数 k 都要对着验证集调，
   没有跨数据集通用值。这是它相对深度学习的结构性劣势，实测见 RESULTS.md 第 3、4 节。
+  局部对比度同样如此：MPCM 的阈值 k 与子块尺度强耦合（NUDT 降 k 提 Pd 会把 Fa
+  推到 25/图），LCM 的纯比值口径在真实复杂背景上没有可用工作点；此外合成场景
+  的 SCRG 增益不能用来排序真实数据集上的方法（见 local_contrast_results.md）。
 - **Canny 的自动阈值只在简单结构上可靠**：Otsu 假设幅值直方图双峰，纹理图上会偏松；
   工业检测仍建议手动标定双阈值。
 - **畸变模型是 5 参数多项式 Brown–Conrady**：不是鱼眼的等距/立体投影模型，接近 180°
@@ -983,6 +1010,7 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
 - [x] 框级 IMM 预测步接入 SORT / DeepSORT / HybridReID（``motion_model="imm"``，关联层零改动）
 - [x] 无观测模式持久化（``predict_no_observation`` + ``imm_freeze_on_miss``，扛长遮挡）
 - [x] 证据质量自适应 λ（``adaptive_lambd`` 逐对调权）+ 抗污染特征库（``min`` / ``topk`` / ``decay``）
+- [x] 经典局部对比度 LCM（Chen 2014）/ MPCM（Wei 2016）+ 三真实数据集全量对照
 
 ## 参考
 
@@ -1013,6 +1041,8 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
 - Stewénius, H., Oskarsson, M., & Åström, K. (2005). *Solutions to Minimal Generalized Relative Pose Problems.*
 - Triggs, B., McLauchlan, P., Hartley, R., & Fitzgibbon, A. (2000). *Bundle Adjustment — A Modern Synthesis.*
 - Lourakis, M. & Argyros, A. (2009). *SBA: A Software Package for Generic Sparse Bundle Adjustment.* ACM TOMS 36(1).
+- Chen, C. L. P., Li, H., Wei, Y., Xia, T., & Tang, Y. Y. (2014). *A Local Contrast Method for Small Infrared Target Detection.* IEEE TGRS 52(1), 574–581. — LCM
+- Wei, Y., You, X., & Li, H. (2016). *Multiscale Patch-based Contrast Measure for Small Infrared Target Detection.* Pattern Recognition 58, 216–226. — MPCM
 - Umeyama, S. (1991). *Least-Squares Estimation of Transformation Parameters Between Two Point Patterns.* TPAMI 13(4).
 
 ## 许可

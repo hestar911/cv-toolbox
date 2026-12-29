@@ -247,6 +247,7 @@ def detect(
     max_area: int = 64,
     threshold: str = "mad",
     tophat_sizes: Sequence[int] | None = None,
+    response: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """单帧红外小目标检测。
 
@@ -260,15 +261,21 @@ def detect(
             详见 :func:`adaptive_threshold`。
         tophat_sizes: 给定则改用**多尺度顶帽**（如 ``(5, 9, 15)``），用于同一
             画面里目标尺度差异很大的真实数据集；``None`` 表示单尺度。
+        response: 给定则直接把外部算好的显著图当作响应（如 LCM / MPCM），
+            跳过顶帽计算；阈值、连通域与面积过滤的后处理完全复用。
 
     Returns:
         ``(boxes, scores)``：``boxes`` 为 ``(N, 4)`` 的 xyxy 浮点框，
-        ``scores`` 为对应框内顶帽响应的均值（越大越像目标）。
+        ``scores`` 为对应框内响应的均值（越大越像目标）。
     """
     img = np.asarray(image, dtype=np.float64)
 
-    # 1) 顶帽：压掉低频背景，只留小亮斑（可选多尺度）
-    if tophat_sizes is not None:
+    # 1) 显著图：外部给定时直接复用；否则走单/多尺度顶帽压低频背景
+    if response is not None:
+        response = np.asarray(response, dtype=np.float64)
+        if response.shape != img.shape:
+            raise ValueError(f"显著图形状 {response.shape} 与图像 {img.shape} 不一致")
+    elif tophat_sizes is not None:
         response = white_tophat_multiscale(img, tophat_sizes)
     else:
         response = white_tophat(img, tophat_size)

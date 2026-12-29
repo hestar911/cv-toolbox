@@ -10,7 +10,14 @@ from .detector import (
     gray_opening,
     local_contrast,
     synthesize_scene,
+    white_tophat_multiscale,
     white_tophat,
+)
+from .patch_contrast import (
+    detect_contrast,
+    lcm_map,
+    mpcm_map,
+    scr_gain,
 )
 
 __all__ = [
@@ -20,6 +27,11 @@ __all__ = [
     "evaluate_detection",
     "synthesize_scene",
     "white_tophat",
+    "white_tophat_multiscale",
     "gray_opening",
     "local_contrast",
+    "lcm_map",
+    "mpcm_map",
+    "detect_contrast",
+    "scr_gain",
 ]

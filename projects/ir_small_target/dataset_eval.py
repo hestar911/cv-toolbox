@@ -64,6 +64,7 @@ from projects.ir_small_target.detector import (
     evaluate_detection,
     global_threshold_baseline,
 )
+from projects.ir_small_target.patch_contrast import detect_contrast
 
 # --------------------------------------------------------------------------- #
 # 数据集索引
@@ -360,6 +361,8 @@ def make_detector(
     max_area_ratio: float = 0.01,
     threshold: str = "std",
     tophat_sizes: tuple[int, ...] | None = None,
+    patch_size: int = 3,
+    patch_sizes: tuple[int, ...] = (3, 5, 7, 9),
 ) -> Callable[[np.ndarray], np.ndarray]:
     """构造"灰度图 → 预测框"的闭包，把面积上限按图像尺寸相对化。
 
@@ -370,7 +373,8 @@ def make_detector(
     （NUAA 364 / IRSTD 1065 / NUDT 108），又不会放过整片云。
 
     Args:
-        method: ``"tophat"`` 本方法 / ``"global"`` 全局阈值基线。
+        method: ``"tophat"``（顶帽）/ ``"lcm"``（Chen 2014）/ ``"mpcm"``
+            （Wei 2016）/ ``"global"``（全局阈值基线）。
         k: 阈值系数。
         tophat_size: 顶帽结构元边长（单尺度）。
         min_area: 连通域面积下限（绝对像素）。实测真值面积中位只有 20~66 px
@@ -380,13 +384,22 @@ def make_detector(
         threshold: 阈值策略，真实数据用 ``"std"``。
         tophat_sizes: 给定时用多尺度顶帽（如 ``(5, 9, 15)``），覆盖尺度差异大的
             数据集。
+        patch_size: LCM 的子块边长。
+        patch_sizes: MPCM 的多尺度子块边长序列。
     """
-    if method not in ("tophat", "global"):
-        raise SystemExit(f"未知方法 {method!r}，可选 tophat / global")
+    if method not in ("tophat", "lcm", "mpcm", "global"):
+        raise SystemExit(f"未知方法 {method!r}，可选 tophat / lcm / mpcm / global")
 
     def _run(image: np.ndarray) -> np.ndarray:
         h, w = image.shape[:2]
         max_area = max(int(min_area) + 1, int(h * w * max_area_ratio))
+        if method in ("lcm", "mpcm"):
+            boxes, _ = detect_contrast(
+                image, method=method, k=k, patch_size=patch_size,
+                patch_sizes=patch_sizes, min_area=min_area,
+                max_area=max_area, threshold=threshold,
+            )
+            return boxes
         if method == "tophat":
             boxes, _ = detect(
                 image,
@@ -534,10 +547,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dataset", nargs="+", default=["all"],
                         help="数据集名：sirst_aug / IRSTD-1k / NUDT-SIRST / all")
     parser.add_argument("--data-root", default=DEFAULT_DATA_ROOT, help="数据集根目录")
-    parser.add_argument("--method", default="tophat", choices=["tophat", "global"],
-                        help="tophat = 本方法；global = 全局阈值基线")
+    parser.add_argument("--method", default="tophat",
+                        choices=["tophat", "lcm", "mpcm", "global"],
+                        help="tophat / lcm(Chen 2014) / mpcm(Wei 2016) / global 基线")
     parser.add_argument("--k", type=float, default=5.0, help="阈值系数")
     parser.add_argument("--tophat-size", type=int, default=11, help="顶帽结构元边长")
+    parser.add_argument("--patch-size", type=int, default=3, help="LCM 子块边长（奇数）")
+    parser.add_argument("--patch-sizes", type=int, nargs="+", default=[3, 5, 7, 9],
+                        help="MPCM 多尺度子块边长（奇数）")
     parser.add_argument("--threshold", default="std", choices=["std", "mad"],
                         help="阈值策略：真实数据用 std，合成数据用 mad")
     parser.add_argument("--min-area", type=int, default=4, help="连通域面积下限")
@@ -583,8 +600,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         det = make_detector(args.method, k=k, tophat_size=tophat_size,
                             min_area=args.min_area, max_area_ratio=args.max_area_ratio,
-                            threshold=args.threshold, tophat_sizes=tophat_sizes)
-        desc = f"size={tophat_sizes}" if tophat_sizes else f"size={tophat_size}"
+                            threshold=args.threshold, tophat_sizes=tophat_sizes,
+                            patch_size=args.patch_size,
+                            patch_sizes=tuple(args.patch_sizes))
+        if args.method in ("lcm", "mpcm"):
+            desc = (f"patch={args.patch_size}" if args.method == "lcm"
+                    else f"patches={tuple(args.patch_sizes)}")
+        else:
+            desc = f"size={tophat_sizes}" if tophat_sizes else f"size={tophat_size}"
         print(f"\n=== {spec.name}（{len(spec.pairs())} 张，{desc}, k={k}）===", flush=True)
         results.append(evaluate_split(spec, det, limit=args.limit))
 
