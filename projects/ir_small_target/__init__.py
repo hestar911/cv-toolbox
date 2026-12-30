@@ -17,6 +17,7 @@ from .patch_contrast import (
     detect_contrast,
     lcm_map,
     mpcm_map,
+    rlcm_map,
     scr_gain,
 )
 
@@ -32,6 +33,7 @@ __all__ = [
     "local_contrast",
     "lcm_map",
     "mpcm_map",
+    "rlcm_map",
     "detect_contrast",
     "scr_gain",
 ]

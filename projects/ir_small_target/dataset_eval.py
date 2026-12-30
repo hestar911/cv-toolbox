@@ -64,7 +64,10 @@ from projects.ir_small_target.detector import (
     evaluate_detection,
     global_threshold_baseline,
 )
-from projects.ir_small_target.patch_contrast import detect_contrast
+from projects.ir_small_target.patch_contrast import (
+    _DEFAULT_RLCM_SCALES,
+    detect_contrast,
+)
 
 # --------------------------------------------------------------------------- #
 # 数据集索引
@@ -363,6 +366,7 @@ def make_detector(
     tophat_sizes: tuple[int, ...] | None = None,
     patch_size: int = 3,
     patch_sizes: tuple[int, ...] = (3, 5, 7, 9),
+    rlcm_scales: tuple[tuple[int, int, int], ...] = _DEFAULT_RLCM_SCALES,
 ) -> Callable[[np.ndarray], np.ndarray]:
     """构造"灰度图 → 预测框"的闭包，把面积上限按图像尺寸相对化。
 
@@ -374,7 +378,7 @@ def make_detector(
 
     Args:
         method: ``"tophat"``（顶帽）/ ``"lcm"``（Chen 2014）/ ``"mpcm"``
-            （Wei 2016）/ ``"global"``（全局阈值基线）。
+            （Wei 2016）/ ``"rlcm"``（Han 2018）/ ``"global"``（全局阈值基线）。
         k: 阈值系数。
         tophat_size: 顶帽结构元边长（单尺度）。
         min_area: 连通域面积下限（绝对像素）。实测真值面积中位只有 20~66 px
@@ -386,18 +390,19 @@ def make_detector(
             数据集。
         patch_size: LCM 的子块边长。
         patch_sizes: MPCM 的多尺度子块边长序列。
+        rlcm_scales: RLCM 的多尺度 ``(cell, K₁, K₂)`` 序列。
     """
-    if method not in ("tophat", "lcm", "mpcm", "global"):
-        raise SystemExit(f"未知方法 {method!r}，可选 tophat / lcm / mpcm / global")
+    if method not in ("tophat", "lcm", "mpcm", "rlcm", "global"):
+        raise SystemExit(f"未知方法 {method!r}，可选 tophat / lcm / mpcm / rlcm / global")
 
     def _run(image: np.ndarray) -> np.ndarray:
         h, w = image.shape[:2]
         max_area = max(int(min_area) + 1, int(h * w * max_area_ratio))
-        if method in ("lcm", "mpcm"):
+        if method in ("lcm", "mpcm", "rlcm"):
             boxes, _ = detect_contrast(
                 image, method=method, k=k, patch_size=patch_size,
-                patch_sizes=patch_sizes, min_area=min_area,
-                max_area=max_area, threshold=threshold,
+                patch_sizes=patch_sizes, rlcm_scales=rlcm_scales,
+                min_area=min_area, max_area=max_area, threshold=threshold,
             )
             return boxes
         if method == "tophat":
@@ -548,13 +553,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="数据集名：sirst_aug / IRSTD-1k / NUDT-SIRST / all")
     parser.add_argument("--data-root", default=DEFAULT_DATA_ROOT, help="数据集根目录")
     parser.add_argument("--method", default="tophat",
-                        choices=["tophat", "lcm", "mpcm", "global"],
-                        help="tophat / lcm(Chen 2014) / mpcm(Wei 2016) / global 基线")
+                        choices=["tophat", "lcm", "mpcm", "rlcm", "global"],
+                        help="tophat / lcm(Chen 2014) / mpcm(Wei 2016) / rlcm(Han 2018) / global 基线")
     parser.add_argument("--k", type=float, default=5.0, help="阈值系数")
     parser.add_argument("--tophat-size", type=int, default=11, help="顶帽结构元边长")
     parser.add_argument("--patch-size", type=int, default=3, help="LCM 子块边长（奇数）")
     parser.add_argument("--patch-sizes", type=int, nargs="+", default=[3, 5, 7, 9],
                         help="MPCM 多尺度子块边长（奇数）")
+    parser.add_argument("--rlcm-scales", nargs="+", default=None,
+                        help="RLCM 多尺度三元组 cell:K1:K2，如 3:1:2 5:2:4 7:3:6 9:4:8")
     parser.add_argument("--threshold", default="std", choices=["std", "mad"],
                         help="阈值策略：真实数据用 std，合成数据用 mad")
     parser.add_argument("--min-area", type=int, default=4, help="连通域面积下限")
@@ -568,6 +575,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--baseline", action="store_true", help="同一批数据上并跑全局阈值基线")
     parser.add_argument("--out", default=None, help="CSV 输出路径")
     args = parser.parse_args(argv)
+
+    rlcm_scales = _DEFAULT_RLCM_SCALES
+    if args.rlcm_scales is not None:
+        try:
+            rlcm_scales = tuple(
+                tuple(int(v) for v in token.split(":")) for token in args.rlcm_scales
+            )
+            if any(len(s) != 3 for s in rlcm_scales):
+                raise ValueError("每组必须恰好三个整数")
+        except ValueError as exc:
+            raise SystemExit(f"--rlcm-scales 格式错误（应为 cell:K1:K2）：{exc}")
+    scale_desc = "+".join(f"{c}({a},{b})" for c, a, b in rlcm_scales)
 
     specs = list_datasets(args.dataset, args.data_root)
 
@@ -602,10 +621,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                             min_area=args.min_area, max_area_ratio=args.max_area_ratio,
                             threshold=args.threshold, tophat_sizes=tophat_sizes,
                             patch_size=args.patch_size,
-                            patch_sizes=tuple(args.patch_sizes))
-        if args.method in ("lcm", "mpcm"):
-            desc = (f"patch={args.patch_size}" if args.method == "lcm"
-                    else f"patches={tuple(args.patch_sizes)}")
+                            patch_sizes=tuple(args.patch_sizes),
+                            rlcm_scales=rlcm_scales)
+        if args.method == "lcm":
+            desc = f"patch={args.patch_size}"
+        elif args.method == "mpcm":
+            desc = f"patches={tuple(args.patch_sizes)}"
+        elif args.method == "rlcm":
+            desc = f"scales={scale_desc}"
         else:
             desc = f"size={tophat_sizes}" if tophat_sizes else f"size={tophat_size}"
         print(f"\n=== {spec.name}（{len(spec.pairs())} 张，{desc}, k={k}）===", flush=True)

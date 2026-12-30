@@ -6,7 +6,7 @@
 
 | 项目 | 解决的问题 | 用到的技术点 | 客观指标 |
 |---|---|---|---|
-| [`ir_small_target`](ir_small_target/) | 红外图像里只有几个像素的弱小目标检测 | 灰度顶帽（含多尺度）、CFAR 自适应阈值、LCM（Chen 2014）/ MPCM（Wei 2016）局部对比度显著图、SCRG、连通域、Pd/Fa 评估 | 合成：Pd 100% / Fa 0；<br>**真实 NUAA-SIRST：顶帽 Pd 98.5% / Fa 0.5**；MPCM 统一 k=8 在 IRSTD-1k / NUDT 上 Pd **+4.71 / +13.01 点**，LCM 无可用工作点（见 `results/local_contrast_results.md`） |
+| [`ir_small_target`](ir_small_target/) | 红外图像里只有几个像素的弱小目标检测 | 灰度顶帽（含多尺度）、CFAR 自适应阈值、LCM（Chen 2014）/ MPCM（Wei 2016）/ RLCM（Han 2018）局部对比度显著图、SCRG、连通域、Pd/Fa 评估 | 合成：Pd 100% / Fa 0；<br>**真实 NUAA-SIRST：顶帽 Pd 98.5% / Fa 0.5**；RLCM 统一 k=8 在 IRSTD-1k 上 **Pd 92.26 / Fa 5.75 / IoU 12.26** 三项全面胜出，NUDT Pd 86.46 最高；LCM 无可用工作点（见 `results/local_contrast_results.md`） |
 | [`doc_scan`](doc_scan/) | 手机拍文档拍成梯形，需要掰正 | Sobel 边缘、连通域定位、直线拟合求交、单应变换、双线性重采样 | 角点误差 0.04 px，矫正后 PSNR 23.4 dB / SSIM 0.91 |
 | [`motion_detect`](motion_detect/) | 固定机位视频里的运动目标检测与跨帧关联 | 时间中位数背景建模、背景差分、闭运算、IoU + 匈牙利跟踪 | 背景建模误差 0.70 灰度级，2 个目标各得 1 条稳定轨迹 |
 | [`motion_detect/demo_sort`](motion_detect/demo_sort.py) | 遮挡导致检测中断，跟踪 ID 跳变 | 8 维卡尔曼预测、两阶段匹配、马氏距离门控 | 遮挡 5 帧后 **IDSW 1→0**、Frag 1→0 |
@@ -23,7 +23,7 @@
 ```bash
 # 任选其一，均需先 conda activate irstd（或装好 numpy）
 python projects/ir_small_target/demo.py
-python projects/ir_small_target/demo_local_contrast.py  # LCM / MPCM 局部对比度 + SCRG
+python projects/ir_small_target/demo_local_contrast.py  # LCM / MPCM / RLCM 局部对比度 + SCRG
 python projects/doc_scan/demo.py
 python projects/motion_detect/demo.py
 python projects/motion_detect/demo_sort.py

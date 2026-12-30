@@ -1,10 +1,10 @@
-"""经典局部对比度显著图：LCM（Chen 2014）与 MPCM（Wei 2016），纯 NumPy。
+"""经典局部对比度显著图：LCM（Chen 2014）、MPCM（Wei 2016）、RLCM（Han 2018），纯 NumPy。
 
 与 :mod:`projects.ir_small_target.detector` 的灰度顶帽互补：
     顶帽只利用"目标比结构元小、背景比结构元大"的**尺度差异**；局部对比度
     则利用"目标比周围 8 个方向的局部背景都突出"的**空间邻域差异**，对尺度
-    相近但对比明显的弱目标更敏感，且 MPCM 的相对方向配对能主动压掉单向
-    亮背景边缘（云边、海天线）带来的虚警。
+    相近但对比明显的弱目标更敏感，且 MPCM 的相对方向配对、RLCM 的 8 方向
+    最小值能主动压掉单向亮背景边缘（云边、海天线）带来的虚警。
 
 两个方法的统一窗口结构：把以像素 ``(y,x)`` 为中心的 ``3×3×k`` 大窗切成
 9 个互不重叠的 ``k×k`` 子块，中间是目标块 T，周围 8 块是背景块 B₁…B₈：
@@ -37,8 +37,23 @@
     只有孤立小目标（或暗目标，此时两个差值同为负、乘积仍为正）才在四对
     方向上一致响应。多尺度取最大以覆盖未知的目标尺寸。
 
-全部用积分图 ``_box_mean``（O(1) 窗口均值）与可分离 ``_max_filter`` 实现，
-8 个邻域块由中心块均值图平移 ``k`` 像素得到，**不重复计算积分图**。
+**RLCM**（Han J, Liang K, Zhou B et al., IEEE GRSL 15(4): 612-616, 2018）：
+    针对 LCM 的"绝对比值无法去除高亮背景"与 MPCM 的"差值难以增强弱目标"，
+    提出**比差联合**的相对局部对比度。中心块取前 ``K₁`` 个最大像素均值
+    ``I_mean0``，8 个背景块各取前 ``K₂`` 个最大像素均值 ``I_meani``
+    （建议 ``K₂`` 略大于 ``K₁``，以压低背景方向的最大值统计量、抑制单像素高亮噪声），
+    逐方向计算增强比值 ``f_i = I_mean0 / I_meani`` 后再做相对差分：
+
+    ``RLCM = min_{i=1..8} (f_i · I_mean0 − I_mean0)
+           = min_{i=1..8} (I_mean0² / I_meani − I_mean0)``,  ``SM = max_s RLCM_s``
+
+    均匀高亮背景（含大面积云层）满足 ``I_mean0 ≈ I_meani``，故响应 ≈ 0，
+    不像 LCM 的 ``I_mean0²/I_max`` 那样正比于背景灰度本身；单向亮边缘因
+    ``min`` 操作被某个亮方向拉到 ≤0；多尺度取最大覆盖未知目标尺寸。
+
+LCM / MPCM 用积分图 ``_box_mean``（O(1) 窗口均值）与可分离 ``_max_filter``
+实现；RLCM 用 ``sliding_window_view`` + 一次 ``np.partition`` 服务同尺寸子块
+的多组 ``(K₁,K₂)`` top-K 均值，8 个邻域块由中心块均值图平移 ``k`` 像素得到。
 """
 
 from __future__ import annotations
@@ -56,6 +71,7 @@ from projects.ir_small_target.detector import (
 __all__ = [
     "lcm_map",
     "mpcm_map",
+    "rlcm_map",
     "detect_contrast",
     "scr_gain",
 ]
@@ -160,12 +176,122 @@ def mpcm_map(
     return saliency
 
 
+def _topk_multi_mean(
+    image: np.ndarray,
+    size: int,
+    pairs: Sequence[tuple[int, int]],
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """一次滑窗 partition 为多组 ``(K₁,K₂)`` 算出 ``size×size`` 块的 top-K 均值图。
+
+    用途：RLCM 的默认三组尺度共用同一个 9×9 子块，只需按最大深度
+    ``Kmax = max(K₁,K₂)`` 做一次 ``np.partition``，尾部切片即可服务所有 K ≤ Kmax
+    的查询（partition 只保证分界位置有序，不保证尾部内部有序，但对"取最大的
+    K 个求均值"而言顺序无关），避免重复划分三次。
+
+    Args:
+        image: ``(H, W)`` 单通道灰度图。
+        size: 块边长（正奇数），以每个像素为中心取块，边界 ``edge`` 复制填充，
+            使输出与输入同尺寸、中心对齐。
+        pairs: 多组 ``(top_a, top_b)`` 最大像素个数。
+
+    Returns:
+        与 ``pairs`` 等长的列表，元素为 ``(mean_a, mean_b)`` 的 ``(H, W)`` 均值图对。
+    """
+    img = np.asarray(image, dtype=np.float64)
+    if size < 1 or size % 2 == 0:
+        raise ValueError("size 必须是正奇数")
+    if not pairs:
+        raise ValueError("pairs 不能为空")
+    kmax = max(max(a, b) for a, b in pairs)
+    if not 1 <= kmax <= size * size:
+        raise ValueError(f"top_k 必须在 [1, {size * size}]，得到 {kmax}")
+    h, w = img.shape
+    pad = size // 2
+    padded = np.pad(img, pad, mode="edge")
+    # 视图不复制原图；(H, W, size, size) 的窗口以 (y,x) 为中心
+    windows = np.lib.stride_tricks.sliding_window_view(padded, (size, size))
+    out: list[tuple[np.ndarray, np.ndarray]] = [
+        (np.empty((h, w), dtype=np.float64), np.empty((h, w), dtype=np.float64))
+        for _ in pairs
+    ]
+    # 按行分批处理，避免大图上同时驻留整幅 (H,W,size,size) 的 partition 结果
+    batch = max(1, min(h, 4 * 1024 * 1024 // max(1, w * size * size)))
+    for y0 in range(0, h, batch):
+        y1 = min(h, y0 + batch)
+        # np.partition 的 kth 只能作用于单轴，先把 (B,W,size,size) 展平为 (B,W,size²)
+        # 用 float32 做排序划分以省内存/提速，均值按 float64 累加保持比值差分精度
+        flat = windows[y0:y1].reshape(y1 - y0, w, -1).astype(np.float32)
+        part = np.partition(flat, -kmax, axis=-1)
+        # part 尾部 kmax 个元素即整块中最大的 kmax 个（顺序无关，只求均值）
+        tail = part[..., -kmax:]
+        for idx, (top_a, top_b) in enumerate(pairs):
+            out[idx][0][y0:y1] = tail[..., -top_a:].mean(axis=-1, dtype=np.float64)
+            out[idx][1][y0:y1] = tail[..., -top_b:].mean(axis=-1, dtype=np.float64)
+    return out
+
+
+def _topk_pair_mean(
+    image: np.ndarray,
+    size: int,
+    top_a: int,
+    top_b: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """单组 top-K 均值图，见 :func:`_topk_multi_mean`。"""
+    return _topk_multi_mean(image, size, [(top_a, top_b)])[0]
+
+
+# Han 2018 多尺度默认配置：(子块边长 k, 中心块 K₁, 背景块 K₂)
+# 论文/Sensors 2022 复现参数为 cell 固定 9×9，三组 K₁∈{2,5,9}, K₂∈{4,9,16}：
+# 用 top-K 个数而非子块尺寸适配目标大小，既覆盖不同尺度又比变 cell 尺寸更省算力。
+# K₁ ≥ 2 是抑制 PNHB（单像素高亮噪声）的关键；K₂ 略大于 K₁ 进一步压低背景方向
+# 的最大值统计量。三数据集前 80 张扫描中，该配置在 Pd/Fa/IoU 上全面优于变 cell 尺度。
+_DEFAULT_RLCM_SCALES: tuple[tuple[int, int, int], ...] = (
+    (9, 2, 4), (9, 5, 9), (9, 9, 16),
+)
+
+
+def rlcm_map(
+    image: np.ndarray,
+    scales: Sequence[tuple[int, int, int]] = _DEFAULT_RLCM_SCALES,
+) -> np.ndarray:
+    """Han 2018 多尺度相对局部对比度显著图（比差联合，亮目标，压高亮背景）。
+
+    Args:
+        image: 单通道灰度图。
+        scales: 尺度序列，每项为 ``(cell_size, K₁, K₂)``；默认
+            ``((9,2,4), (9,5,9), (9,9,16))``（Han 2018 论文配置），
+            固定 9×9 子块用三组 top-K 适配目标大小，且 ``K₁≥2`` 抑制 PNHB。
+
+    Returns:
+        ``(H, W)`` 非负显著图；均匀高亮背景与单向亮边缘处 ≈0，小亮目标处凸起。
+    """
+    img = np.asarray(image, dtype=np.float64)
+    if not scales:
+        raise ValueError("scales 不能为空")
+    # 相同 cell 尺寸的多组 (K₁,K₂) 合并为一次 partition
+    grouped: dict[int, list[tuple[int, int]]] = {}
+    for size, k1, k2 in scales:
+        grouped.setdefault(size, []).append((k1, k2))
+    saliency = np.zeros(img.shape, dtype=np.float64)
+    for size, pairs in grouped.items():
+        for m0, nb_top in _topk_multi_mean(img, size, pairs):
+            ratios = [
+                (m0 * m0) / np.maximum(_shift_blocks(nb_top, dy, dx, size), 1e-9) - m0
+                for dy, dx in _OFFSETS
+            ]
+            # 8 方向取最小：任一方向背景更亮即拉低响应，抑制边缘与高亮杂波
+            rlcm_s = np.clip(np.minimum.reduce(ratios), 0.0, None)
+            saliency = np.maximum(saliency, rlcm_s)
+    return saliency
+
+
 def detect_contrast(
     image: np.ndarray,
     method: str = "mpcm",
     k: float = 8.0,
     patch_size: int = 3,
     patch_sizes: Sequence[int] = (3, 5, 7, 9),
+    rlcm_scales: Sequence[tuple[int, int, int]] = _DEFAULT_RLCM_SCALES,
     min_area: int = 4,
     max_area: int = 655,
     threshold: str = "std",
@@ -177,10 +303,11 @@ def detect_contrast(
 
     Args:
         image: 单通道灰度图。
-        method: ``"lcm"`` 或 ``"mpcm"``。
+        method: ``"lcm"``、``"mpcm"`` 或 ``"rlcm"``。
         k: 阈值系数 ``thresh = mean + k·std``（真实数据用 ``"std"``）。
         patch_size: LCM 的子块边长。
         patch_sizes: MPCM 的多尺度子块边长序列。
+        rlcm_scales: RLCM 的多尺度 ``(cell, K₁, K₂)`` 序列。
         min_area / max_area: 连通域面积上下界（像素）。
         threshold: ``"std"``（真实数据）或 ``"mad"``（合成高斯噪声）。
 
@@ -191,8 +318,10 @@ def detect_contrast(
         response = lcm_map(image, patch_size=patch_size)
     elif method == "mpcm":
         response = mpcm_map(image, patch_sizes=patch_sizes)
+    elif method == "rlcm":
+        response = rlcm_map(image, scales=rlcm_scales)
     else:
-        raise ValueError(f"未知局部对比度方法 {method!r}，可选 'lcm' / 'mpcm'")
+        raise ValueError(f"未知局部对比度方法 {method!r}，可选 'lcm' / 'mpcm' / 'rlcm'")
     return detect(
         image, k=k, min_area=min_area, max_area=max_area,
         threshold=threshold, response=response,

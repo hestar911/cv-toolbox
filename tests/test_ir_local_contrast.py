@@ -1,10 +1,11 @@
-"""LCM（Chen 2014）/ MPCM（Wei 2016）局部对比度显著图的单元测试。
+"""LCM（Chen 2014）/ MPCM（Wei 2016）/ RLCM（Han 2018）局部对比度显著图的单元测试。
 
-覆盖四点：
-    1. 亮目标增强、暗目标响应差异（LCM 只亮、MPCM 亮暗皆可）；
-    2. 单向背景边缘抑制（相对方向配对的核心价值）；
-    3. 多尺度覆盖、边界填充与非法参数；
-    4. detect_contrast 端到端检测与 SCRG 增益口径。
+覆盖五点：
+    1. 亮目标增强、暗目标响应差异（LCM/RLCM 只亮、MPCM 亮暗皆可）；
+    2. 单向背景边缘抑制、均匀高亮背景消除（比差联合的核心价值）；
+    3. PNHB（单像素高亮噪声）抑制与 top-K 块均值数值正确性；
+    4. 多尺度覆盖、边界填充与非法参数；
+    5. detect_contrast 端到端检测与 SCRG 增益口径。
 """
 
 from __future__ import annotations
@@ -16,9 +17,11 @@ import numpy as np
 from projects.ir_small_target.detector import synthesize_scene, white_tophat
 from projects.ir_small_target.patch_contrast import (
     _shift_blocks,
+    _topk_pair_mean,
     detect_contrast,
     lcm_map,
     mpcm_map,
+    rlcm_map,
     scr_gain,
 )
 
@@ -90,19 +93,84 @@ class TestLocalContrastMaps(unittest.TestCase):
             mpcm_map(img, patch_sizes=(3, 6))
         with self.assertRaises(ValueError):
             mpcm_map(img, smooth_size=2)
+        with self.assertRaises(ValueError):
+            rlcm_map(img, scales=())
+        with self.assertRaises(ValueError):
+            rlcm_map(img, scales=((3, 2, 10),))
+        with self.assertRaises(ValueError):
+            _topk_pair_mean(img, 4, 1, 2)
+
+
+class TestRLCM(unittest.TestCase):
+    """Han 2018 比差联合相对局部对比度的数值性质。"""
+
+    def test_topk_pair_mean_matches_brute_force(self) -> None:
+        """分块 partition 的 top-K 均值与直接排序逐像素一致。"""
+        rng = np.random.default_rng(7)
+        img = rng.normal(100.0, 15.0, size=(23, 29))
+        size, k1, k2 = 5, 3, 7
+        m1, m2 = _topk_pair_mean(img, size, k1, k2)
+        pad = size // 2
+        padded = np.pad(img, pad, mode="edge")
+        for y in (0, 3, 11, 22):
+            for x in (0, 7, 14, 28):
+                block = np.sort(padded[y:y + size, x:x + size].ravel())[::-1]
+                # partition 用 float32 提速，允许 ~1e-5 的累加误差
+                self.assertAlmostEqual(float(m1[y, x]), float(block[:k1].mean()), places=4)
+                self.assertAlmostEqual(float(m2[y, x]), float(block[:k2].mean()), places=4)
+
+    def test_bright_target_and_uniform_bright_background(self) -> None:
+        """亮目标响应强；均匀高亮背景响应恒为 0（LCM 则会随背景灰度放大）。"""
+        bright, cx, cy = _scene_with_target(+1.0)
+        r = rlcm_map(bright)
+        self.assertGreater(float(r[cy, cx]), 10.0)
+        self.assertAlmostEqual(float(r[10, 10]), 0.0, places=9)
+        for level in (50.0, 200.0, 1000.0):
+            flat = np.full((48, 48), level)
+            self.assertAlmostEqual(float(rlcm_map(flat).max()), 0.0, places=9)
+
+    def test_step_edge_is_suppressed(self) -> None:
+        """单向亮/暗阶跃边缘被 8 方向 min 压为 0。"""
+        step = np.full((96, 96), 100.0)
+        step[:, 48:] = 180.0
+        self.assertAlmostEqual(float(rlcm_map(step).max()), 0.0, places=9)
+
+    def test_pnhb_suppressed_by_k1_ge_2(self) -> None:
+        """K₁≥2 时 2×2 真实目标强于单像素高亮噪声（PNHB）。"""
+        img = np.full((64, 64), 100.0)
+        img[20:22, 20:22] = 180.0
+        img[40, 40] = 190.0
+        r = rlcm_map(img)
+        self.assertGreater(float(r[21, 21]), float(r[40, 40]))
+        # K₁=1 会把单像素噪声放大到超过目标，这正是论文要求 K₁>1 的原因
+        r_k1 = rlcm_map(img, scales=((3, 1, 2),))
+        self.assertGreater(float(r_k1[40, 40]), float(r_k1[21, 21]))
+
+    def test_bright_cloud_gradient_residual_is_small(self) -> None:
+        """平滑高亮亮云（无目标）：RLCM 比差联合的梯度残留远低于 LCM。"""
+        yy, xx = np.mgrid[0:64, 0:64]
+        cloud = 150.0 + 60.0 * np.exp(-((xx - 32) ** 2 + (yy - 32) ** 2) / (2 * 12.0 ** 2))
+        self.assertLess(float(rlcm_map(cloud).max()), float(lcm_map(cloud).max()) / 10.0)
+
+    def test_dark_target_is_zero(self) -> None:
+        """RLCM 沿用 LCM 的亮目标假设，暗目标响应为 0。"""
+        dark, cx, cy = _scene_with_target(-1.0)
+        self.assertAlmostEqual(float(rlcm_map(dark)[cy, cx]), 0.0, places=9)
 
 
 class TestDetectContrast(unittest.TestCase):
     """端到端检测与 SCRG 指标。"""
 
     def test_detect_contrast_on_synthetic_sequence(self) -> None:
-        """云杂波合成图上 LCM/MPCM 都能检出目标且输出合法框。
+        """云杂波合成图上 LCM/MPCM/RLCM 都能检出目标且输出合法框。
 
         LCM 的比值响应在非均匀背景上基线高（均值≈96），阈值系数需更小；
-        MPCM 的乘积响应背景接近 0（均值≈0.36），可用更大 k 压虚警。
+        MPCM 的乘积响应背景接近 0（均值≈0.36），可用更大 k 压虚警；
+        RLCM 响应更稀疏（多数像素严格为 0，MAD=0 不能用），且低 k 下目标与
+        杂波会连成超过面积上限的大块，需 k≈18 才分离出目标核心。
         """
         img, _ = synthesize_scene(clutter=20.0, seed=0)
-        for method, k in (("lcm", 3.0), ("mpcm", 8.0)):
+        for method, k in (("lcm", 3.0), ("mpcm", 8.0), ("rlcm", 18.0)):
             boxes, scores = detect_contrast(
                 img, method=method, k=k, min_area=2, max_area=64, threshold="std",
             )
@@ -111,11 +179,13 @@ class TestDetectContrast(unittest.TestCase):
             self.assertGreater(len(boxes), 0)
 
     def test_scr_gain_mpcm_beats_tophat(self) -> None:
-        """云杂波场景下 MPCM 的 SCRG 明显高于顶帽。"""
+        """云杂波场景下 MPCM/RLCM 的 SCRG 明显高于顶帽。"""
         img, gt = synthesize_scene(clutter=20.0, seed=0)
         g_top = scr_gain(img, white_tophat(img, 7), gt)
         g_mpcm = scr_gain(img, mpcm_map(img), gt)
+        g_rlcm = scr_gain(img, rlcm_map(img), gt)
         self.assertGreater(g_mpcm, g_top)
+        self.assertGreater(g_rlcm, g_top)
         self.assertGreater(g_mpcm, 0.0)
 
     def test_method_validation(self) -> None:
