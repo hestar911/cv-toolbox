@@ -49,7 +49,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 # 以脚本方式运行时，把项目根目录加入模块搜索路径
 if __package__ in (None, ""):
@@ -67,6 +67,11 @@ from projects.ir_small_target.detector import (
 from projects.ir_small_target.patch_contrast import (
     _DEFAULT_RLCM_SCALES,
     detect_contrast,
+)
+from projects.ir_small_target.saliency_fusion import (
+    DEFAULT_METHODS as FUSION_DEFAULT_METHODS,
+    DEFAULT_WEIGHTS as FUSION_DEFAULT_WEIGHTS,
+    detect_fused,
 )
 
 # --------------------------------------------------------------------------- #
@@ -367,6 +372,10 @@ def make_detector(
     patch_size: int = 3,
     patch_sizes: tuple[int, ...] = (3, 5, 7, 9),
     rlcm_scales: tuple[tuple[int, int, int], ...] = _DEFAULT_RLCM_SCALES,
+    fusion_methods: tuple[str, ...] = FUSION_DEFAULT_METHODS,
+    fusion_weights: Mapping[str, float] | None = None,
+    fusion_norm: str = "quantile",
+    fusion_cap: float | None = 20.0,
 ) -> Callable[[np.ndarray], np.ndarray]:
     """构造"灰度图 → 预测框"的闭包，把面积上限按图像尺寸相对化。
 
@@ -378,7 +387,8 @@ def make_detector(
 
     Args:
         method: ``"tophat"``（顶帽）/ ``"lcm"``（Chen 2014）/ ``"mpcm"``
-            （Wei 2016）/ ``"rlcm"``（Han 2018）/ ``"global"``（全局阈值基线）。
+            （Wei 2016）/ ``"rlcm"``（Han 2018）/ ``"fusion"``（多算子归一化加权融合）/
+            ``"global"``（全局阈值基线）。
         k: 阈值系数。
         tophat_size: 顶帽结构元边长（单尺度）。
         min_area: 连通域面积下限（绝对像素）。实测真值面积中位只有 20~66 px
@@ -391,13 +401,29 @@ def make_detector(
         patch_size: LCM 的子块边长。
         patch_sizes: MPCM 的多尺度子块边长序列。
         rlcm_scales: RLCM 的多尺度 ``(cell, K₁, K₂)`` 序列。
+        fusion_methods: 融合所用的显著图算子名序列（默认 tophat/mpcm/rlcm）。
+        fusion_weights: 融合权重字典（缺省用 ``saliency_fusion.DEFAULT_WEIGHTS``）。
+        fusion_norm: 融合归一化模式（``std`` / ``mad`` / ``quantile`` / ``minmax``）。
+        fusion_cap: 单路归一化后的限幅上限，防极端尖峰独大；``None`` 不限幅。
     """
-    if method not in ("tophat", "lcm", "mpcm", "rlcm", "global"):
-        raise SystemExit(f"未知方法 {method!r}，可选 tophat / lcm / mpcm / rlcm / global")
+    if method not in ("tophat", "lcm", "mpcm", "rlcm", "fusion", "global"):
+        raise SystemExit(
+            f"未知方法 {method!r}，可选 tophat / lcm / mpcm / rlcm / fusion / global"
+        )
 
     def _run(image: np.ndarray) -> np.ndarray:
         h, w = image.shape[:2]
         max_area = max(int(min_area) + 1, int(h * w * max_area_ratio))
+        if method == "fusion":
+            boxes, _ = detect_fused(
+                image, k=k, min_area=min_area, max_area=max_area, threshold=threshold,
+                methods=fusion_methods, weights=fusion_weights,
+                norm=fusion_norm, cap=fusion_cap,
+                tophat_size=tophat_size, tophat_sizes=tophat_sizes,
+                patch_size=patch_size, patch_sizes=patch_sizes,
+                rlcm_scales=rlcm_scales,
+            )
+            return boxes
         if method in ("lcm", "mpcm", "rlcm"):
             boxes, _ = detect_contrast(
                 image, method=method, k=k, patch_size=patch_size,
@@ -553,8 +579,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="数据集名：sirst_aug / IRSTD-1k / NUDT-SIRST / all")
     parser.add_argument("--data-root", default=DEFAULT_DATA_ROOT, help="数据集根目录")
     parser.add_argument("--method", default="tophat",
-                        choices=["tophat", "lcm", "mpcm", "rlcm", "global"],
-                        help="tophat / lcm(Chen 2014) / mpcm(Wei 2016) / rlcm(Han 2018) / global 基线")
+                        choices=["tophat", "lcm", "mpcm", "rlcm", "fusion", "global"],
+                        help="tophat / lcm(Chen 2014) / mpcm(Wei 2016) / rlcm(Han 2018) "
+                             "/ fusion(多算子归一化加权融合) / global 基线")
+    parser.add_argument("--fusion-methods", nargs="+", default=list(FUSION_DEFAULT_METHODS),
+                        choices=["tophat", "lcm", "mpcm", "rlcm"],
+                        help="融合成员算子（默认 tophat mpcm rlcm）")
+    parser.add_argument("--fusion-weights", default=None,
+                        help="融合权重，形如 tophat:1,mpcm:0.5,rlcm:1（缺省用默认权重）")
+    parser.add_argument("--fusion-norm", default="quantile",
+                        choices=["std", "mad", "quantile", "minmax"],
+                        help="融合前单路显著图归一化模式")
+    parser.add_argument("--fusion-cap", type=float, default=20.0,
+                        help="单路归一化上限；传 -1 表示不限幅")
     parser.add_argument("--k", type=float, default=5.0, help="阈值系数")
     parser.add_argument("--tophat-size", type=int, default=11, help="顶帽结构元边长")
     parser.add_argument("--patch-size", type=int, default=3, help="LCM 子块边长（奇数）")
@@ -587,6 +624,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as exc:
             raise SystemExit(f"--rlcm-scales 格式错误（应为 cell:K1:K2）：{exc}")
     scale_desc = "+".join(f"{c}({a},{b})" for c, a, b in rlcm_scales)
+
+    fusion_weights: dict[str, float] | None = None
+    if args.fusion_weights is not None:
+        try:
+            fusion_weights = {}
+            for token in args.fusion_weights.split(","):
+                name, val = token.strip().split(":")
+                if name not in ("tophat", "lcm", "mpcm", "rlcm"):
+                    raise ValueError(f"未知算子 {name!r}")
+                fusion_weights[name] = float(val)
+        except ValueError as exc:
+            raise SystemExit(f"--fusion-weights 格式错误（应为 tophat:1,mpcm:0.5,rlcm:1）：{exc}")
+    fusion_cap = None if args.fusion_cap < 0 else args.fusion_cap
 
     specs = list_datasets(args.dataset, args.data_root)
 
@@ -622,13 +672,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                             threshold=args.threshold, tophat_sizes=tophat_sizes,
                             patch_size=args.patch_size,
                             patch_sizes=tuple(args.patch_sizes),
-                            rlcm_scales=rlcm_scales)
+                            rlcm_scales=rlcm_scales,
+                            fusion_methods=tuple(args.fusion_methods),
+                            fusion_weights=fusion_weights,
+                            fusion_norm=args.fusion_norm,
+                            fusion_cap=fusion_cap)
         if args.method == "lcm":
             desc = f"patch={args.patch_size}"
         elif args.method == "mpcm":
             desc = f"patches={tuple(args.patch_sizes)}"
         elif args.method == "rlcm":
             desc = f"scales={scale_desc}"
+        elif args.method == "fusion":
+            desc = f"norm={args.fusion_norm},cap={fusion_cap},members={'+'.join(args.fusion_methods)}"
         else:
             desc = f"size={tophat_sizes}" if tophat_sizes else f"size={tophat_size}"
         print(f"\n=== {spec.name}（{len(spec.pairs())} 张，{desc}, k={k}）===", flush=True)

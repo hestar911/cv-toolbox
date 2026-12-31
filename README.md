@@ -55,6 +55,7 @@
 | 跟踪评测 | `projects/motion_detect` | MOTA / IDSW / Frag / MT / ML |
 | 非线性状态估计 | `vision.estimation` | **EKF**（解析 Jacobian + Joseph 协方差）、**UKF**（无迹变换 + 缩放 sigma 点）、**IMM 交互多模型**（CV + CT± 并行滤波 + 马尔可夫切换 + 似然加权混合）、CTRV/CV/CT 运动模型（含 ω→0 极限）、笛卡尔/极坐标观测 |
 | 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM / **MS-SSIM**（5 级多尺度 l/c/s 分解，Wang 2003 权重；超分、去噪评测） |
+| **红外小目标检测** | `projects/ir_small_target` | 灰度顶帽（单/多尺度）、CFAR 自适应阈值、LCM/MPCM/RLCM 局部对比度显著图、**分位数归一化加权融合（多路共识）**、SCRG、Pd/Fa/IoU 评测 |
 | 基础算法功底 | `algobox.*` | 并查集、堆、排序、二分、图算法、DP |
 
 > `algobox` 子包是配套的通用算法集合（零依赖），服务于"笔试/面试手撕"场景；
@@ -138,11 +139,27 @@ RLCM / Han 2018，见 [`local_contrast_results.md`](projects/ir_small_target/res
   合成云杂波上 MPCM/RLCM 的 SCRG 28.69/40.69 dB 看似压倒顶帽 6.42 dB，真实排序却更
   复杂，说明 **合成场景只能验证物理性质，不能给真实方法排序或直接迁移阈值**。
 
+进一步把顶帽、MPCM、RLCM 三路显著图先做**分位数归一化**（`clip((S−median)/(q0.995−median), 0, 20)`）
+再按 `(1, 0.5, 1)` 加权求和，构成"多路共识"检测器（见
+[`fusion_results.md`](projects/ir_small_target/results/fusion_results.md)）：
+真目标在多个算子上同时凸起被叠加，单路虚警被融合阈值挡下。三数据集零调参统一
+``k=10``：
+
+| 数据集 | 融合 `k=10` Pd(%) | Fa(每图) | IoU(%) | 对照最优单算子（Pd / Fa / IoU） |
+|---|---|---|---|---|
+| NUAA-SIRST | 97.94 | **0.37** | 45.63 | 顶帽 98.49 / 0.50 / **53.56** |
+| IRSTD-1k | **96.97** | 7.60 | **15.34** | RLCM 92.26 / **5.75** / 12.26 |
+| NUDT-SIRST | 85.71 | **1.84** | **18.12** | RLCM **86.46** / 2.54 / 13.85 |
+
+代价是三路显著图计算量叠加，且 NUAA 上框定位 IoU 仍低于单顶帽——融合的价值
+在于**三数据集零调参的稳健折中**，而不是每个单项都拿第一。
+
 ```bash
 # 复现（需要 numpy + pillow，数据集路径用 --data-root 指定）
 python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted --baseline
 python -m projects.ir_small_target.dataset_eval --method mpcm --k 8 --dataset all
 python -m projects.ir_small_target.dataset_eval --method lcm  --k 3 --dataset all
+python -m projects.ir_small_target.dataset_eval --method fusion --k 10 --dataset all
 ```
 
 ## 八个完整项目 `projects/`
@@ -1021,6 +1038,7 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
 - [x] 无观测模式持久化（``predict_no_observation`` + ``imm_freeze_on_miss``，扛长遮挡）
 - [x] 证据质量自适应 λ（``adaptive_lambd`` 逐对调权）+ 抗污染特征库（``min`` / ``topk`` / ``decay``）
 - [x] 经典局部对比度 LCM（Chen 2014）/ MPCM（Wei 2016）/ RLCM（Han 2018）+ 三真实数据集全量对照
+- [x] 多算子显著图归一化加权融合（分位数归一化 + 限幅 + 共识检测）+ 三数据集全量对照
 
 ## 参考
 
