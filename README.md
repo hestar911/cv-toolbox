@@ -55,7 +55,7 @@
 | 跟踪评测 | `projects/motion_detect` | MOTA / IDSW / Frag / MT / ML |
 | 非线性状态估计 | `vision.estimation` | **EKF**（解析 Jacobian + Joseph 协方差）、**UKF**（无迹变换 + 缩放 sigma 点）、**IMM 交互多模型**（CV + CT± 并行滤波 + 马尔可夫切换 + 似然加权混合）、CTRV/CV/CT 运动模型（含 ω→0 极限）、笛卡尔/极坐标观测 |
 | 图像质量指标 | `vision.metrics` | MSE / MAE / PSNR / SSIM / **MS-SSIM**（5 级多尺度 l/c/s 分解，Wang 2003 权重；超分、去噪评测） |
-| **红外小目标检测** | `projects/ir_small_target` | 灰度顶帽（单/多尺度）、CFAR 自适应阈值、LCM/MPCM/RLCM 局部对比度显著图、**分位数归一化加权融合（多路共识）**、SCRG、Pd/Fa/IoU 评测 |
+| **红外小目标检测** | `projects/ir_small_target` | 灰度顶帽（单/多尺度）、CFAR 自适应阈值、LCM/MPCM/RLCM 局部对比度显著图、**分位数归一化加权融合（多路共识）**、**低秩稀疏 IPI + 局部对比度先验加权（IALM/RPCA）**、SCRG、Pd/Fa/IoU 评测 |
 | 基础算法功底 | `algobox.*` | 并查集、堆、排序、二分、图算法、DP |
 
 > `algobox` 子包是配套的通用算法集合（零依赖），服务于"笔试/面试手撕"场景；
@@ -154,12 +154,21 @@ RLCM / Han 2018，见 [`local_contrast_results.md`](projects/ir_small_target/res
 代价是三路显著图计算量叠加，且 NUAA 上框定位 IoU 仍低于单顶帽——融合的价值
 在于**三数据集零调参的稳健折中**，而不是每个单项都拿第一。
 
+另实现了**低秩稀疏支路** IPI（`low_rank_sparse.py`：patch-image → IALM 求
+`min ‖B‖_*+λ‖W⊙T‖_1, D=B+T`，用 RLCM 局部对比度给稀疏项逐列重加权；见
+[`ipi_results.md`](projects/ir_small_target/results/ipi_results.md)）。统一 `k=12`
+在三数据集拿到 **Pd/Fa/IoU = 92.30/1.03/39.91、89.23/7.84/10.93、83.07/2.16/18.84**：
+NUAA 的 Pd 与 RLCM 打平，NUDT 的 IoU 18.84 是统一超参下最高，但 IRSTD-1k
+复杂云杂波下落后于 RLCM/融合，且每帧 15 轮 SVD 比顶帽慢约两百倍，定位为
+**离线低秩基线对照**，实时前端仍推荐顶帽或融合。
+
 ```bash
 # 复现（需要 numpy + pillow，数据集路径用 --data-root 指定）
 python -m projects.ir_small_target.dataset_eval --dataset all --preset adapted --baseline
 python -m projects.ir_small_target.dataset_eval --method mpcm --k 8 --dataset all
 python -m projects.ir_small_target.dataset_eval --method lcm  --k 3 --dataset all
 python -m projects.ir_small_target.dataset_eval --method fusion --k 10 --dataset all
+python -m projects.ir_small_target.dataset_eval --method ipi --k 12 --dataset all
 ```
 
 ## 八个完整项目 `projects/`
@@ -1039,6 +1048,7 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
 - [x] 证据质量自适应 λ（``adaptive_lambd`` 逐对调权）+ 抗污染特征库（``min`` / ``topk`` / ``decay``）
 - [x] 经典局部对比度 LCM（Chen 2014）/ MPCM（Wei 2016）/ RLCM（Han 2018）+ 三真实数据集全量对照
 - [x] 多算子显著图归一化加权融合（分位数归一化 + 限幅 + 共识检测）+ 三数据集全量对照
+- [x] 低秩稀疏 IPI（patch-image + IALM/RPCA + 局部对比度先验加权）+ 三数据集全量对照
 
 ## 参考
 
@@ -1072,6 +1082,9 @@ IMM **MOTA 0.950 / IDSW 0 / 0.95 px**；IMM 平均模型概率在直走段 CV 0.
 - Chen, C. L. P., Li, H., Wei, Y., Xia, T., & Tang, Y. Y. (2014). *A Local Contrast Method for Small Infrared Target Detection.* IEEE TGRS 52(1), 574–581. — LCM
 - Wei, Y., You, X., & Li, H. (2016). *Multiscale Patch-based Contrast Measure for Small Infrared Target Detection.* Pattern Recognition 58, 216–226. — MPCM
 - Han, J., Liang, K., Zhou, B., Zhu, X., Zhao, J., & Zhao, L. (2018). *Infrared Small Target Detection Utilizing the Multiscale Relative Local Contrast Measure.* IEEE GRSL 15(4), 612–616. — RLCM
+- Gao, C., Meng, D., Yang, Y., Wang, Y., Zhou, Z., & Hauptmann, A. G. (2013). *Infrared Small Target Detection Based on the Low-Rank and Sparse Matrix Decomposition.* IET Image Processing 7(5), 519–530. — IPI
+- Candès, E. J., Li, X., Ma, Y., & Wright, J. (2011). *Robust Principal Component Analysis?* JACM 58(3), 1–37. — IALM
+- Zhang, X., Li, W., Cao, G., et al. (2019). *Infrared Small Target Detection Based on Partial Sum of the Tensor Nuclear Norm.* Remote Sensing 11(4), 382. — PSTNN / 重加权稀疏先验
 - Umeyama, S. (1991). *Least-Squares Estimation of Transformation Parameters Between Two Point Patterns.* TPAMI 13(4).
 
 ## 许可

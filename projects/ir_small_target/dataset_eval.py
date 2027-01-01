@@ -73,6 +73,7 @@ from projects.ir_small_target.saliency_fusion import (
     DEFAULT_WEIGHTS as FUSION_DEFAULT_WEIGHTS,
     detect_fused,
 )
+from projects.ir_small_target.low_rank_sparse import detect_ipi
 
 # --------------------------------------------------------------------------- #
 # 数据集索引
@@ -376,6 +377,12 @@ def make_detector(
     fusion_weights: Mapping[str, float] | None = None,
     fusion_norm: str = "quantile",
     fusion_cap: float | None = 20.0,
+    ipi_patch_size: int = 5,
+    ipi_stride: int = 2,
+    ipi_max_iter: int = 15,
+    ipi_prior: str = "contrast",
+    ipi_strength: float = 3.0,
+    ipi_fold: str = "mean",
 ) -> Callable[[np.ndarray], np.ndarray]:
     """构造"灰度图 → 预测框"的闭包，把面积上限按图像尺寸相对化。
 
@@ -388,7 +395,7 @@ def make_detector(
     Args:
         method: ``"tophat"``（顶帽）/ ``"lcm"``（Chen 2014）/ ``"mpcm"``
             （Wei 2016）/ ``"rlcm"``（Han 2018）/ ``"fusion"``（多算子归一化加权融合）/
-            ``"global"``（全局阈值基线）。
+            ``"ipi"``（低秩稀疏 IPI + 局部先验加权）/ ``"global"``（全局阈值基线）。
         k: 阈值系数。
         tophat_size: 顶帽结构元边长（单尺度）。
         min_area: 连通域面积下限（绝对像素）。实测真值面积中位只有 20~66 px
@@ -405,15 +412,24 @@ def make_detector(
         fusion_weights: 融合权重字典（缺省用 ``saliency_fusion.DEFAULT_WEIGHTS``）。
         fusion_norm: 融合归一化模式（``std`` / ``mad`` / ``quantile`` / ``minmax``）。
         fusion_cap: 单路归一化后的限幅上限，防极端尖峰独大；``None`` 不限幅。
+        ipi_patch_size / ipi_stride / ipi_max_iter / ipi_prior / ipi_strength /
+            ipi_fold: IPI 低秩稀疏分解参数，见 ``low_rank_sparse.ipi_map``。
     """
-    if method not in ("tophat", "lcm", "mpcm", "rlcm", "fusion", "global"):
+    if method not in ("tophat", "lcm", "mpcm", "rlcm", "fusion", "ipi", "global"):
         raise SystemExit(
-            f"未知方法 {method!r}，可选 tophat / lcm / mpcm / rlcm / fusion / global"
+            "未知方法 {!r}，可选 tophat / lcm / mpcm / rlcm / fusion / ipi / global".format(method)
         )
 
     def _run(image: np.ndarray) -> np.ndarray:
         h, w = image.shape[:2]
         max_area = max(int(min_area) + 1, int(h * w * max_area_ratio))
+        if method == "ipi":
+            boxes, _ = detect_ipi(
+                image, k=k, min_area=min_area, max_area=max_area, threshold=threshold,
+                patch_size=ipi_patch_size, stride=ipi_stride, max_iter=ipi_max_iter,
+                prior=ipi_prior, prior_strength=ipi_strength, fold_mode=ipi_fold,
+            )
+            return boxes
         if method == "fusion":
             boxes, _ = detect_fused(
                 image, k=k, min_area=min_area, max_area=max_area, threshold=threshold,
@@ -579,9 +595,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="数据集名：sirst_aug / IRSTD-1k / NUDT-SIRST / all")
     parser.add_argument("--data-root", default=DEFAULT_DATA_ROOT, help="数据集根目录")
     parser.add_argument("--method", default="tophat",
-                        choices=["tophat", "lcm", "mpcm", "rlcm", "fusion", "global"],
+                        choices=["tophat", "lcm", "mpcm", "rlcm", "fusion", "ipi", "global"],
                         help="tophat / lcm(Chen 2014) / mpcm(Wei 2016) / rlcm(Han 2018) "
-                             "/ fusion(多算子归一化加权融合) / global 基线")
+                             "/ fusion(多算子归一化加权融合) / ipi(低秩稀疏) / global 基线")
     parser.add_argument("--fusion-methods", nargs="+", default=list(FUSION_DEFAULT_METHODS),
                         choices=["tophat", "lcm", "mpcm", "rlcm"],
                         help="融合成员算子（默认 tophat mpcm rlcm）")
@@ -592,6 +608,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="融合前单路显著图归一化模式")
     parser.add_argument("--fusion-cap", type=float, default=20.0,
                         help="单路归一化上限；传 -1 表示不限幅")
+    parser.add_argument("--ipi-patch-size", type=int, default=5, help="IPI 补丁边长（奇数）")
+    parser.add_argument("--ipi-stride", type=int, default=2, help="IPI 滑窗步长（>1 加速）")
+    parser.add_argument("--ipi-iter", type=int, default=15, help="IPI IALM 最大迭代轮数")
+    parser.add_argument("--ipi-prior", default="contrast", choices=["contrast", "none"],
+                        help="IPI 稀疏惩罚权重先验：contrast = RLCM 局部对比度加权，none = 原始 IPI")
+    parser.add_argument("--ipi-strength", type=float, default=3.0, help="IPI 局部先验强度")
+    parser.add_argument("--ipi-fold", default="mean", choices=["mean", "max"],
+                        help="IPI 稀疏分量折叠模式：mean 重叠平均 / max 保留峰值")
     parser.add_argument("--k", type=float, default=5.0, help="阈值系数")
     parser.add_argument("--tophat-size", type=int, default=11, help="顶帽结构元边长")
     parser.add_argument("--patch-size", type=int, default=3, help="LCM 子块边长（奇数）")
@@ -676,7 +700,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                             fusion_methods=tuple(args.fusion_methods),
                             fusion_weights=fusion_weights,
                             fusion_norm=args.fusion_norm,
-                            fusion_cap=fusion_cap)
+                            fusion_cap=fusion_cap,
+                            ipi_patch_size=args.ipi_patch_size,
+                            ipi_stride=args.ipi_stride,
+                            ipi_max_iter=args.ipi_iter,
+                            ipi_prior=args.ipi_prior,
+                            ipi_strength=args.ipi_strength,
+                            ipi_fold=args.ipi_fold)
         if args.method == "lcm":
             desc = f"patch={args.patch_size}"
         elif args.method == "mpcm":
@@ -685,6 +715,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             desc = f"scales={scale_desc}"
         elif args.method == "fusion":
             desc = f"norm={args.fusion_norm},cap={fusion_cap},members={'+'.join(args.fusion_methods)}"
+        elif args.method == "ipi":
+            desc = (f"patch={args.ipi_patch_size},stride={args.ipi_stride},"
+                    f"iter={args.ipi_iter},prior={args.ipi_prior}:{args.ipi_strength},"
+                    f"fold={args.ipi_fold}")
         else:
             desc = f"size={tophat_sizes}" if tophat_sizes else f"size={tophat_size}"
         print(f"\n=== {spec.name}（{len(spec.pairs())} 张，{desc}, k={k}）===", flush=True)
